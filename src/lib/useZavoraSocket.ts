@@ -77,6 +77,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
   const deviceKeyRef = useRef<string>('');
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
+  const pendingQueuePrefsRef = useRef<MatchPreferences | null>(null);
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
 
@@ -166,10 +167,17 @@ export function useZavoraSocket(soundEnabled: boolean) {
             setSubscription(data.subscription as PublicSubscriptionStatus);
           }
           if (data.ban) {
+            pendingQueuePrefsRef.current = null;
             setBan(data.ban as ActiveBanInfo);
             setPhase('banned');
           } else {
             setBan(null);
+            if (pendingQueuePrefsRef.current) {
+              const queuedPrefs = pendingQueuePrefsRef.current;
+              pendingQueuePrefsRef.current = null;
+              setStatusNotice('');
+              sendRaw({ type: 'queue:join', preferences: queuedPrefs });
+            }
           }
           break;
         }
@@ -209,6 +217,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
         }
 
         case 'queue:waiting': {
+          pendingQueuePrefsRef.current = null;
           setPhase('searching');
           setPartner(null);
           setPartnerTyping(false);
@@ -218,12 +227,14 @@ export function useZavoraSocket(soundEnabled: boolean) {
         }
 
         case 'queue:cancelled': {
+          pendingQueuePrefsRef.current = null;
           setPhase('idle');
           setStatusNotice(String(data.reason || 'Search cancelled.'));
           break;
         }
 
         case 'match:found': {
+          pendingQueuePrefsRef.current = null;
           setPhase('connected');
           setPartner((data.partner as PartnerMeta) || null);
           setPartnerTyping(false);
@@ -486,7 +497,10 @@ export function useZavoraSocket(soundEnabled: boolean) {
       setStatusNotice('');
       setPhase('searching');
       const ok = sendRaw({ type: 'queue:join', preferences: targetPrefs });
-      if (!ok) {
+      if (ok) {
+        pendingQueuePrefsRef.current = null;
+      } else {
+        pendingQueuePrefsRef.current = targetPrefs;
         setStatusNotice('Connecting to real-time server. Please wait a moment...');
         connectWs();
       }
@@ -495,6 +509,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
   );
 
   const cancelSearch = useCallback(() => {
+    pendingQueuePrefsRef.current = null;
     sendRaw({ type: 'queue:cancel' });
     setPhase('idle');
   }, [sendRaw]);
@@ -506,10 +521,18 @@ export function useZavoraSocket(soundEnabled: boolean) {
     setPartnerReconnecting(false);
     setStatusNotice('');
     setPhase('searching');
-    sendRaw({ type: 'chat:next', preferences });
-  }, [preferences, sendRaw]);
+    const ok = sendRaw({ type: 'chat:next', preferences });
+    if (ok) {
+      pendingQueuePrefsRef.current = null;
+    } else {
+      pendingQueuePrefsRef.current = preferences;
+      setStatusNotice('Reconnecting to find a new stranger...');
+      connectWs();
+    }
+  }, [connectWs, preferences, sendRaw]);
 
   const endChat = useCallback(() => {
+    pendingQueuePrefsRef.current = null;
     sendRaw({ type: 'chat:leave' });
     setPhase('ended');
     setPartnerTyping(false);

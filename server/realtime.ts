@@ -40,6 +40,8 @@ interface ClientSocketState {
   queuePrefs: MatchPreferences | null;
   queuedAt: number | null;
   blockedSessions: Set<string>;
+  lastPartnerSessionId: string | null;
+  recentPartners: Map<string, number>;
   disconnectTimer: NodeJS.Timeout | null;
   connected: boolean;
 }
@@ -462,6 +464,8 @@ export class RealtimeEngine {
         queuePrefs: null,
         queuedAt: null,
         blockedSessions: new Set(),
+        lastPartnerSessionId: null,
+        recentPartners: new Map(),
         disconnectTimer: null,
         connected: true,
       };
@@ -867,10 +871,21 @@ export class RealtimeEngine {
     const config = db.getConfig();
     if (config.maintenanceMode || !config.siteEnabled || !config.matchmakingEnabled) return;
 
+    const now = Date.now();
+    const RECENT_COOLDOWN_MS = 90_000;
+    const FALLBACK_REPEAT_WAIT_MS = 10_000;
+
+    // Deduplicate and prune stale/inactive entries from queue
+    const seen = new Set<string>();
     this.queue = this.queue.filter((sid) => {
+      if (seen.has(sid)) return false;
       const c = this.clients.get(sid);
-      return Boolean(c && c.connected && !c.conversationId && c.queuePrefs);
+      if (!c || !c.connected || c.conversationId || !c.queuePrefs) return false;
+      seen.add(sid);
+      return true;
     });
+
+    if (this.queue.length < 2) return;
 
     const matchedIds = new Set<string>();
     for (let i = 0; i < this.queue.length; i++) {
@@ -879,8 +894,9 @@ export class RealtimeEngine {
       const clientA = this.clients.get(idA);
       if (!clientA || !clientA.queuePrefs) continue;
 
+      const waitedA = now - (clientA.queuedAt || now);
       let bestPartner: ClientSocketState | null = null;
-      let bestScore = -1;
+      let bestScore = -Infinity;
 
       for (let j = i + 1; j < this.queue.length; j++) {
         const idB = this.queue[j];
@@ -888,12 +904,32 @@ export class RealtimeEngine {
         const clientB = this.clients.get(idB);
         if (!clientB || !clientB.queuePrefs) continue;
 
-        if (this.areCompatible(clientA, clientB, config)) {
-          const { score } = this.computeSharedMatch(clientA.queuePrefs, clientB.queuePrefs);
-          if (score > bestScore) {
-            bestScore = score;
-            bestPartner = clientB;
-          }
+        if (!this.areCompatible(clientA, clientB, config)) continue;
+
+        const waitedB = now - (clientB.queuedAt || now);
+        const lastMatchA = clientA.recentPartners.get(clientB.sessionId) || 0;
+        const lastMatchB = clientB.recentPartners.get(clientA.sessionId) || 0;
+        const isLastPartner =
+          clientA.lastPartnerSessionId === clientB.sessionId ||
+          clientB.lastPartnerSessionId === clientA.sessionId;
+        const isRecentPartner =
+          isLastPartner ||
+          now - lastMatchA < RECENT_COOLDOWN_MS ||
+          now - lastMatchB < RECENT_COOLDOWN_MS;
+
+        // Avoid re-matching the same two strangers right after clicking Next.
+        // Only fall back to a recent/previous partner if both have waited >= 10s with no fresh partner available.
+        if (isRecentPartner && (waitedA < FALLBACK_REPEAT_WAIT_MS || waitedB < FALLBACK_REPEAT_WAIT_MS)) {
+          continue;
+        }
+
+        const { score: sharedScore } = this.computeSharedMatch(clientA.queuePrefs, clientB.queuePrefs);
+        const freshnessBonus = isRecentPartner ? (isLastPartner ? -500 : 0) : 1000;
+        const candidateScore = freshnessBonus + sharedScore + Math.random();
+
+        if (candidateScore > bestScore) {
+          bestScore = candidateScore;
+          bestPartner = clientB;
         }
       }
 
@@ -907,6 +943,26 @@ export class RealtimeEngine {
     if (matchedIds.size > 0) {
       this.queue = this.queue.filter((sid) => !matchedIds.has(sid));
       this.broadcastPresence();
+    }
+  }
+
+  private recordRecentPartner(client: ClientSocketState, partnerSessionId: string, now: number) {
+    const RECENT_COOLDOWN_MS = 90_000;
+    const MAX_RECENT = 30;
+    client.lastPartnerSessionId = partnerSessionId;
+    client.recentPartners.delete(partnerSessionId);
+    client.recentPartners.set(partnerSessionId, now);
+
+    // Prune expired entries first, then enforce size cap (oldest inserted first)
+    for (const [sid, ts] of client.recentPartners.entries()) {
+      if (now - ts >= RECENT_COOLDOWN_MS) {
+        client.recentPartners.delete(sid);
+      }
+    }
+    while (client.recentPartners.size > MAX_RECENT) {
+      const oldestKey = client.recentPartners.keys().next().value;
+      if (!oldestKey) break;
+      client.recentPartners.delete(oldestKey);
     }
   }
 
@@ -932,6 +988,7 @@ export class RealtimeEngine {
   }
 
   private startConversation(a: ClientSocketState, b: ClientSocketState) {
+    const now = Date.now();
     const convId = `cnv_${crypto.randomBytes(10).toString('hex')}`;
     const pa = a.queuePrefs!;
     const pb = b.queuePrefs!;
@@ -945,6 +1002,8 @@ export class RealtimeEngine {
     b.queuedAt = null;
     a.conversationId = convId;
     b.conversationId = convId;
+    this.recordRecentPartner(a, b.sessionId, now);
+    this.recordRecentPartner(b, a.sessionId, now);
 
     const conv: ActiveConversation = {
       id: convId,
@@ -952,7 +1011,7 @@ export class RealtimeEngine {
       sessionB: b.sessionId,
       scope,
       language,
-      startedAt: Date.now(),
+      startedAt: now,
       messages: [],
       lastReportedBy: new Set(),
     };

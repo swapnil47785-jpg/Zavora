@@ -185,10 +185,18 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
 
   useEffect(() => {
     fetch(apiUrl('/api/admin/status'))
-      .then((r) => parseJsonSafe<{ needsSetup?: boolean }>(r))
-      .then(({ data, isHtmlFallback }) => {
-        if (isHtmlFallback) {
-          setAuthError('Backend server not connected at this domain. Please run the Node server (server.ts) or set VITE_API_URL.');
+      .then(async (r) => {
+        if (r.status === 405) {
+          return { data: null, isStaticHost: true };
+        }
+        const parsed = await parseJsonSafe<{ needsSetup?: boolean }>(r);
+        return { data: parsed.data, isStaticHost: parsed.isHtmlFallback };
+      })
+      .then(({ data, isStaticHost }) => {
+        if (isStaticHost) {
+          setAuthError(
+            'Static hosting (like Cloudflare Workers *.workers.dev) cannot run server.ts, /api/admin/login, or live chat WebSockets. Host the Node.js server (npm run build && npm run start) or set VITE_API_URL to your backend URL.'
+          );
         } else if (data) {
           setNeedsSetup(Boolean(data.needsSetup));
         }
@@ -332,8 +340,10 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
         token?: string;
         username?: string;
       }>(res);
-      if (isHtmlFallback) {
-        setAuthError('Backend server not reachable at this URL. Host server.ts (Node.js) or configure VITE_API_URL.');
+      if (res.status === 405 || isHtmlFallback) {
+        setAuthError(
+          'Static hosting (like Cloudflare Workers *.workers.dev) cannot process POST /api/admin/bootstrap or live chat WebSockets (HTTP 405). Host server.ts on a Node.js server or set VITE_API_URL to your live backend URL.'
+        );
         return;
       }
       if (!res.ok || !data?.token) {
@@ -370,8 +380,10 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
         username?: string;
         totpEnabled?: boolean;
       }>(res);
-      if (isHtmlFallback) {
-        setAuthError('Backend server not reachable at this URL. Cloudflare static hosting alone cannot run /api/admin/login — host server.ts (Node.js) or set VITE_API_URL.');
+      if (res.status === 405 || isHtmlFallback) {
+        setAuthError(
+          'Static hosting (like Cloudflare Workers *.workers.dev) cannot process POST /api/admin/login or live chat WebSockets (HTTP 405). Host server.ts on a Node.js server or set VITE_API_URL to your live backend URL.'
+        );
         return;
       }
       if (!res.ok || !data) {
@@ -414,8 +426,10 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
         token?: string;
         username?: string;
       }>(res);
-      if (isHtmlFallback) {
-        setAuthError('Backend server not reachable at this URL.');
+      if (res.status === 405 || isHtmlFallback) {
+        setAuthError(
+          'Static hosting (like Cloudflare Workers *.workers.dev) cannot process admin sign-in (HTTP 405). Host server.ts on a Node.js server or set VITE_API_URL to your live backend URL.'
+        );
         return;
       }
       if (!res.ok || !data?.token) {
