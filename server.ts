@@ -12,6 +12,7 @@ import {
   extractClientIp,
   extractCountry,
   generateToken,
+  getAllowedOrigins,
   hashIdentifier,
   hashPassword,
   hashToken,
@@ -40,11 +41,28 @@ if (process.env.TRUST_PROXY !== 'false') {
 
 app.use(express.json({ limit: '256kb' }));
 
-// Baseline security headers
-app.use((_req, res, next) => {
+// Baseline security headers + optional CORS allowlist for split frontend/backend hosting
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-XSS-Protection', '0');
+
+  const origin = req.headers.origin;
+  const allowed = getAllowedOrigins().map((o) => o.toLowerCase());
+  if (origin && allowed.length > 0) {
+    const norm = origin.replace(/\/+$/, '').toLowerCase();
+    if (allowed.includes(norm) || allowed.includes('*')) {
+      res.setHeader('Access-Control-Allow-Origin', allowed.includes('*') ? origin : origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+  }
   next();
 });
 

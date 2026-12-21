@@ -10,6 +10,7 @@ import type {
   PublicSubscriptionStatus,
 } from '../../shared/types.js';
 import { playSoftTone } from './sound.js';
+import { apiUrl, parseJsonSafe, wsUrl } from './api.js';
 
 const DEFAULT_PREFS: MatchPreferences = {
   scope: 'global',
@@ -125,13 +126,12 @@ export function useZavoraSocket(soundEnabled: boolean) {
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const qs = new URLSearchParams({
       sessionId: sessionIdRef.current,
       visitorKey: visitorKeyRef.current,
       deviceKey: deviceKeyRef.current,
     });
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?${qs.toString()}`);
+    const ws = new WebSocket(wsUrl(qs.toString()));
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -426,7 +426,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
     // Connect WebSocket immediately in parallel with bootstrap so online count updates instantaneously
     connectWs();
 
-    fetch('/api/public/bootstrap', {
+    fetch(apiUrl('/api/public/bootstrap'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
@@ -437,9 +437,9 @@ export function useZavoraSocket(soundEnabled: boolean) {
         recordVisit: !alreadyCounted,
       }),
     })
-      .then((res) => res.json())
-      .then((data) => {
-        if (!active) return;
+      .then((res) => parseJsonSafe<PublicBootstrap & { sessionId?: string }>(res))
+      .then(({ data }) => {
+        if (!active || !data) return;
         sessionStorage.setItem('zavora_visit_recorded', '1');
         if (typeof data.sessionId === 'string') {
           sessionIdRef.current = data.sessionId;
@@ -590,7 +590,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
   const submitSubscription = useCallback(
     async (payload: { planId: string; senderNumber: string; transactionId: string }) => {
       try {
-        const res = await fetch('/api/public/subscribe', {
+        const res = await fetch(apiUrl('/api/public/subscribe'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',

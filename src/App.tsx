@@ -9,6 +9,7 @@ import {
   saveCachedPalette,
   type ThemePalette,
 } from './lib/theme.js';
+import { apiUrl, parseJsonSafe } from './lib/api.js';
 import { BrandMark } from './components/BrandMark.js';
 import { HomeView } from './components/HomeView.js';
 import { BeforeStartView } from './components/BeforeStartView.js';
@@ -82,9 +83,13 @@ export default function App() {
   useEffect(() => {
     if (!isAdminRoute) return;
     let active = true;
-    fetch('/api/public/theme')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
+    fetch(apiUrl('/api/public/theme'))
+      .then((res) =>
+        res.ok
+          ? parseJsonSafe<Partial<ThemePalette>>(res)
+          : Promise.resolve({ data: null, isHtmlFallback: false })
+      )
+      .then(({ data }) => {
         if (!active || !data) return;
         syncPalette(data, true);
       })

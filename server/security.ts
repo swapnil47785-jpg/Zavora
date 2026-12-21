@@ -154,17 +154,58 @@ export function sanitizeHexColor(raw: string, fallback: string): string {
   return fallback;
 }
 
+function normalizeHost(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/:(80|443)$/, '');
+}
+
+export function getAllowedOrigins(): string[] {
+  return (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
 export function isValidOrigin(req: Request): boolean {
   const origin = req.headers.origin;
   if (!origin) return true;
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
-  if (!host) return false;
+
+  let parsed: URL;
   try {
-    const parsed = new URL(origin);
-    return parsed.host === host;
+    parsed = new URL(origin);
   } catch {
     return false;
   }
+
+  const normalizedOrigin = parsed.origin.replace(/\/+$/, '').toLowerCase();
+  const allowedList = getAllowedOrigins().map((o) => o.toLowerCase());
+  if (allowedList.includes(normalizedOrigin) || allowedList.includes('*')) {
+    return true;
+  }
+
+  const originHost = normalizeHost(parsed.host);
+  const candidates = new Set<string>();
+  const rawForwarded = (req.headers['x-forwarded-host'] || '').toString();
+  for (const part of rawForwarded.split(',')) {
+    const clean = normalizeHost(part);
+    if (clean) candidates.add(clean);
+  }
+  const rawHost = (req.headers.host || '').toString();
+  for (const part of rawHost.split(',')) {
+    const clean = normalizeHost(part);
+    if (clean) candidates.add(clean);
+  }
+  if (process.env.APP_URL) {
+    try {
+      candidates.add(normalizeHost(new URL(process.env.APP_URL).host));
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+
+  return candidates.has(originHost);
 }
 
 // In-memory sliding window limiter (key -> timestamps)

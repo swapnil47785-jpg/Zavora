@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -35,6 +35,7 @@ import type {
   SubscriptionPlan,
 } from '../../shared/types.js';
 import { BrandMark } from './BrandMark.js';
+import { apiUrl, parseJsonSafe, wsUrl } from '../lib/api.js';
 
 type AdminTab =
   | 'overview'
@@ -172,7 +173,7 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
       if (init.body && !headers.has('Content-Type')) {
         headers.set('Content-Type', 'application/json');
       }
-      const res = await fetch(url, { ...init, headers });
+      const res = await fetch(apiUrl(url), { ...init, headers });
       if (res.status === 401) {
         setToken(null);
         throw new Error('Session expired. Please sign in again.');
@@ -183,10 +184,14 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
   );
 
   useEffect(() => {
-    fetch('/api/admin/status')
-      .then((r) => r.json())
-      .then((d) => {
-        setNeedsSetup(Boolean(d.needsSetup));
+    fetch(apiUrl('/api/admin/status'))
+      .then((r) => parseJsonSafe<{ needsSetup?: boolean }>(r))
+      .then(({ data, isHtmlFallback }) => {
+        if (isHtmlFallback) {
+          setAuthError('Backend server not connected at this domain. Please run the Node server (server.ts) or set VITE_API_URL.');
+        } else if (data) {
+          setNeedsSetup(Boolean(data.needsSetup));
+        }
         setCheckingSetup(false);
       })
       .catch(() => setCheckingSetup(false));
@@ -214,14 +219,13 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
 
     const connect = () => {
       if (!active) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const qs = new URLSearchParams({
         sessionId: getKey(localStorage, 'zavora_session_id'),
         visitorKey: getKey(localStorage, 'zavora_visitor_key'),
         deviceKey: getKey(localStorage, 'zavora_device_key'),
         passive: '1',
       });
-      ws = new WebSocket(`${protocol}//${window.location.host}/ws?${qs.toString()}`);
+      ws = new WebSocket(wsUrl(qs.toString()));
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(String(event.data));
@@ -318,23 +322,31 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
     setAuthBusy(true);
     setAuthError('');
     try {
-      const res = await fetch('/api/admin/bootstrap', {
+      const res = await fetch(apiUrl('/api/admin/bootstrap'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: loginUser, password: loginPass }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Setup failed.');
+      const { data, isHtmlFallback } = await parseJsonSafe<{
+        error?: string;
+        token?: string;
+        username?: string;
+      }>(res);
+      if (isHtmlFallback) {
+        setAuthError('Backend server not reachable at this URL. Host server.ts (Node.js) or configure VITE_API_URL.');
+        return;
+      }
+      if (!res.ok || !data?.token) {
+        setAuthError(data?.error || `Setup failed (HTTP ${res.status}).`);
         return;
       }
       setNeedsSetup(false);
       setToken(data.token);
-      setUsername(data.username);
+      setUsername(data.username || loginUser);
       setTotpEnabled(false);
       setLoginPass('');
     } catch {
-      setAuthError('Network error during setup.');
+      setAuthError('Could not connect to the backend server. Please check your hosting URL and internet connection.');
     } finally {
       setAuthBusy(false);
     }
@@ -345,14 +357,25 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
     setAuthBusy(true);
     setAuthError('');
     try {
-      const res = await fetch('/api/admin/login', {
+      const res = await fetch(apiUrl('/api/admin/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: loginUser, password: loginPass }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Sign-in failed.');
+      const { data, isHtmlFallback } = await parseJsonSafe<{
+        error?: string;
+        requiresTotp?: boolean;
+        challengeId?: string;
+        token?: string;
+        username?: string;
+        totpEnabled?: boolean;
+      }>(res);
+      if (isHtmlFallback) {
+        setAuthError('Backend server not reachable at this URL. Cloudflare static hosting alone cannot run /api/admin/login — host server.ts (Node.js) or set VITE_API_URL.');
+        return;
+      }
+      if (!res.ok || !data) {
+        setAuthError(data?.error || `Sign-in failed (HTTP ${res.status}).`);
         return;
       }
       if (data.requiresTotp && data.challengeId) {
@@ -360,12 +383,16 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
         setLoginPass('');
         return;
       }
+      if (!data.token) {
+        setAuthError(data.error || 'Sign-in failed.');
+        return;
+      }
       setToken(data.token);
-      setUsername(data.username);
+      setUsername(data.username || loginUser);
       setTotpEnabled(Boolean(data.totpEnabled));
       setLoginPass('');
     } catch {
-      setAuthError('Network error during sign-in.');
+      setAuthError('Could not connect to the backend server. Please check that the Node.js server is running and reachable.');
     } finally {
       setAuthBusy(false);
     }
@@ -377,20 +404,28 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
     setAuthBusy(true);
     setAuthError('');
     try {
-      const res = await fetch('/api/admin/login/totp', {
+      const res = await fetch(apiUrl('/api/admin/login/totp'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ challengeId: totpChallengeId, code: totpCode }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Invalid verification code.');
+      const { data, isHtmlFallback } = await parseJsonSafe<{
+        error?: string;
+        token?: string;
+        username?: string;
+      }>(res);
+      if (isHtmlFallback) {
+        setAuthError('Backend server not reachable at this URL.');
+        return;
+      }
+      if (!res.ok || !data?.token) {
+        setAuthError(data?.error || 'Invalid verification code.');
         return;
       }
       setTotpChallengeId(null);
       setTotpCode('');
       setToken(data.token);
-      setUsername(data.username);
+      setUsername(data.username || loginUser);
       setTotpEnabled(true);
     } catch {
       setAuthError('Verification failed.');
@@ -436,6 +471,23 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
       showToast('err', err instanceof Error ? err.message : 'Save failed.');
     }
   };
+
+  const colorSaveTimerRef = useRef<number | null>(null);
+  const scheduleColorAutoSave = useCallback(
+    (patch: Pick<SiteConfig, 'defaultTheme' | 'accentColor' | 'accentColorDark'>) => {
+      if (colorSaveTimerRef.current) window.clearTimeout(colorSaveTimerRef.current);
+      colorSaveTimerRef.current = window.setTimeout(() => {
+        saveConfigPatch(patch, 'Theme & colors saved permanently.');
+      }, 280);
+    },
+    [token, range]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (colorSaveTimerRef.current) window.clearTimeout(colorSaveTimerRef.current);
+    };
+  }, []);
 
   const openReportSnapshot = async (id: string) => {
     try {
@@ -2060,7 +2112,14 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                       const nextTheme = e.target.value === 'dark' ? 'dark' : 'light';
                       const nextCfg = { ...config, defaultTheme: nextTheme } as SiteConfig;
                       setConfig(nextCfg);
-                      onPaletteChange?.({ defaultTheme: nextTheme, accentColor: nextCfg.accentColor, accentColorDark: nextCfg.accentColorDark }, false);
+                      try {
+                        localStorage.setItem('zavora_theme', nextTheme);
+                        localStorage.removeItem('zavora_theme_manual');
+                      } catch {
+                        // ignore
+                      }
+                      onPaletteChange?.({ defaultTheme: nextTheme, accentColor: nextCfg.accentColor, accentColorDark: nextCfg.accentColorDark }, true);
+                      scheduleColorAutoSave({ defaultTheme: nextTheme, accentColor: nextCfg.accentColor, accentColorDark: nextCfg.accentColorDark });
                     }}
                     className="w-full h-10 px-3 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] bg-[#F7F8FA] dark:bg-[#0B0F14]"
                   >
@@ -2074,7 +2133,14 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                     onClick={() => {
                       const nextCfg = { ...config, defaultTheme: 'light' as const, accentColor: '#0E6F78', accentColorDark: '#2FA8B2' };
                       setConfig(nextCfg);
-                      onPaletteChange?.({ defaultTheme: 'light', accentColor: '#0E6F78', accentColorDark: '#2FA8B2' }, false);
+                      try {
+                        localStorage.setItem('zavora_theme', 'light');
+                        localStorage.removeItem('zavora_theme_manual');
+                      } catch {
+                        // ignore
+                      }
+                      onPaletteChange?.({ defaultTheme: 'light', accentColor: '#0E6F78', accentColorDark: '#2FA8B2' }, true);
+                      scheduleColorAutoSave({ defaultTheme: 'light', accentColor: '#0E6F78', accentColorDark: '#2FA8B2' });
                     }}
                     className="w-full h-10 px-3 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] text-xs font-medium hover:bg-[#F7F8FA] dark:hover:bg-[#19222C]"
                   >
@@ -2090,7 +2156,8 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                       onChange={(e) => {
                         const val = e.target.value.toUpperCase();
                         setConfig({ ...config, accentColor: val });
-                        onPaletteChange?.({ defaultTheme: config.defaultTheme, accentColor: val, accentColorDark: config.accentColorDark }, false);
+                        onPaletteChange?.({ defaultTheme: config.defaultTheme, accentColor: val, accentColorDark: config.accentColorDark }, true);
+                        scheduleColorAutoSave({ defaultTheme: config.defaultTheme, accentColor: val, accentColorDark: config.accentColorDark });
                       }}
                       className="w-12 h-10 px-1 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] shrink-0"
                     />
@@ -2100,7 +2167,9 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                         const val = e.target.value;
                         setConfig({ ...config, accentColor: val });
                         if (/^#[0-9a-fA-F]{6}$/.test(val.trim())) {
-                          onPaletteChange?.({ defaultTheme: config.defaultTheme, accentColor: val.trim().toUpperCase(), accentColorDark: config.accentColorDark }, false);
+                          const normalized = val.trim().toUpperCase();
+                          onPaletteChange?.({ defaultTheme: config.defaultTheme, accentColor: normalized, accentColorDark: config.accentColorDark }, true);
+                          scheduleColorAutoSave({ defaultTheme: config.defaultTheme, accentColor: normalized, accentColorDark: config.accentColorDark });
                         }
                       }}
                       placeholder="#0E6F78"
@@ -2117,7 +2186,8 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                       onChange={(e) => {
                         const val = e.target.value.toUpperCase();
                         setConfig({ ...config, accentColorDark: val });
-                        onPaletteChange?.({ defaultTheme: config.defaultTheme, accentColor: config.accentColor, accentColorDark: val }, false);
+                        onPaletteChange?.({ defaultTheme: config.defaultTheme, accentColor: config.accentColor, accentColorDark: val }, true);
+                        scheduleColorAutoSave({ defaultTheme: config.defaultTheme, accentColor: config.accentColor, accentColorDark: val });
                       }}
                       className="w-12 h-10 px-1 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] shrink-0"
                     />
@@ -2127,7 +2197,9 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                         const val = e.target.value;
                         setConfig({ ...config, accentColorDark: val });
                         if (/^#[0-9a-fA-F]{6}$/.test(val.trim())) {
-                          onPaletteChange?.({ defaultTheme: config.defaultTheme, accentColor: config.accentColor, accentColorDark: val.trim().toUpperCase() }, false);
+                          const normalized = val.trim().toUpperCase();
+                          onPaletteChange?.({ defaultTheme: config.defaultTheme, accentColor: config.accentColor, accentColorDark: normalized }, true);
+                          scheduleColorAutoSave({ defaultTheme: config.defaultTheme, accentColor: config.accentColor, accentColorDark: normalized });
                         }
                       }}
                       placeholder="#2FA8B2"
