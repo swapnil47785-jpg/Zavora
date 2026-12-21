@@ -487,6 +487,11 @@ class ZavoraDatabase {
     }
   }
 
+  getConfigUpdatedAt(): string {
+    const row = this.db.prepare('SELECT updated_at FROM site_config WHERE id = 1').get();
+    return row && typeof row.updated_at === 'string' ? row.updated_at : '';
+  }
+
   updateConfig(patch: Partial<SiteConfig>): SiteConfig {
     const current = this.getConfig();
     const merged: SiteConfig = {
@@ -527,9 +532,13 @@ class ZavoraDatabase {
       .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
       .run(JSON.stringify(merged), new Date().toISOString());
     try {
-      this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     } catch {
-      // ignore if checkpoint is temporarily busy
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(FULL);');
+      } catch {
+        // ignore if checkpoint is temporarily busy
+      }
     }
     return merged;
   }

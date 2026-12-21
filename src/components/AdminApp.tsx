@@ -316,9 +316,20 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
         if (hRes.ok) setHealth(await hRes.json());
         if (cRes.ok) {
           const d = await cRes.json();
-          setConfig(d.config);
+          const hasPendingColor =
+            Boolean(pendingColorPatchRef.current) || colorSavingCountRef.current > 0;
+          setConfig((prev) =>
+            hasPendingColor && prev && d.config
+              ? {
+                  ...d.config,
+                  defaultTheme: prev.defaultTheme,
+                  accentColor: prev.accentColor,
+                  accentColorDark: prev.accentColorDark,
+                }
+              : d.config
+          );
           setBannedWordsText((d.config?.bannedWords || []).join('\n'));
-          if (d.config && onPaletteChange) {
+          if (!hasPendingColor && d.config && onPaletteChange) {
             onPaletteChange(
               {
                 defaultTheme: d.config.defaultTheme,
@@ -514,21 +525,88 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
   };
 
   const colorSaveTimerRef = useRef<number | null>(null);
+  const pendingColorPatchRef = useRef<Pick<SiteConfig, 'defaultTheme' | 'accentColor' | 'accentColorDark'> | null>(null);
+  const colorSavingCountRef = useRef(0);
+  const colorSaveSeqRef = useRef(0);
+
+  const flushColorSave = useCallback(
+    async (silent = false) => {
+      if (colorSaveTimerRef.current) {
+        window.clearTimeout(colorSaveTimerRef.current);
+        colorSaveTimerRef.current = null;
+      }
+      const patch = pendingColorPatchRef.current;
+      if (!patch || !token) return;
+      pendingColorPatchRef.current = null;
+      const mySeq = ++colorSaveSeqRef.current;
+      colorSavingCountRef.current += 1;
+      try {
+        const res = await authFetch('/api/admin/config', {
+          method: 'PUT',
+          keepalive: true,
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Failed to save colors.');
+        if (mySeq === colorSaveSeqRef.current && data.config) {
+          setConfig((prev) => (prev ? { ...prev, ...data.config } : data.config));
+          if (onPaletteChange) {
+            onPaletteChange(
+              {
+                defaultTheme: data.config.defaultTheme,
+                accentColor: data.config.accentColor,
+                accentColorDark: data.config.accentColorDark,
+              },
+              true
+            );
+          }
+          if (!silent) showToast('ok', 'Theme & colors saved permanently.');
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast('err', err instanceof Error ? err.message : 'Color save failed.');
+        }
+      } finally {
+        colorSavingCountRef.current = Math.max(0, colorSavingCountRef.current - 1);
+      }
+    },
+    [authFetch, onPaletteChange, showToast, token]
+  );
+
   const scheduleColorAutoSave = useCallback(
     (patch: Pick<SiteConfig, 'defaultTheme' | 'accentColor' | 'accentColorDark'>) => {
+      pendingColorPatchRef.current = patch;
       if (colorSaveTimerRef.current) window.clearTimeout(colorSaveTimerRef.current);
       colorSaveTimerRef.current = window.setTimeout(() => {
-        saveConfigPatch(patch, 'Theme & colors saved permanently.');
-      }, 280);
+        flushColorSave(false);
+      }, 180);
     },
-    [token, range]
+    [flushColorSave]
   );
 
   useEffect(() => {
-    return () => {
-      if (colorSaveTimerRef.current) window.clearTimeout(colorSaveTimerRef.current);
+    const onHide = () => {
+      if (pendingColorPatchRef.current) {
+        flushColorSave(true);
+      }
     };
-  }, []);
+    const onVis = () => {
+      if (document.visibilityState === 'hidden' && pendingColorPatchRef.current) {
+        flushColorSave(true);
+      }
+    };
+    window.addEventListener('pagehide', onHide);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      document.removeEventListener('visibilitychange', onVis);
+      if (pendingColorPatchRef.current) {
+        flushColorSave(true);
+      } else if (colorSaveTimerRef.current) {
+        window.clearTimeout(colorSaveTimerRef.current);
+      }
+    };
+  }, [flushColorSave]);
 
   const openReportSnapshot = async (id: string) => {
     try {

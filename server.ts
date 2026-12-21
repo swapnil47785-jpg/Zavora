@@ -130,11 +130,14 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/api/public/theme', (_req, res) => {
   const config = db.getConfig();
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
   res.json({
     defaultTheme: config.defaultTheme,
     accentColor: config.accentColor,
     accentColorDark: config.accentColorDark,
     siteName: config.siteName,
+    updatedAt: db.getConfigUpdatedAt(),
   });
 });
 
@@ -169,7 +172,19 @@ function injectInitialPresence(html: string, req: Request, res: Response): strin
   const { deviceHash } = ensureDeviceCookie(req, res);
   const counts = realtime.getLiveCountsIncludingDevice(deviceHash);
   const online = Math.max(1, Number(counts.onlineCount || 1));
-  const script = `<script>window.__ZAVORA_INITIAL_ONLINE__=${online};</script>`;
+  const cfg = db.getConfig();
+  const initialPalette = {
+    defaultTheme: cfg.defaultTheme === 'dark' ? 'dark' : 'light',
+    accentColor: sanitizeHexColor(cfg.accentColor, '#0E6F78'),
+    accentColorDark: sanitizeHexColor(cfg.accentColorDark, '#2FA8B2'),
+    updatedAt: db.getConfigUpdatedAt(),
+  };
+  const safeJson = JSON.stringify(initialPalette).replace(/</g, '\\u003c');
+  const script = `<script>window.__ZAVORA_INITIAL_ONLINE__=${online};window.__ZAVORA_INITIAL_PALETTE__=${safeJson};</script>`;
+  // Insert BEFORE any inline theme script in <head> so first paint uses the exact DB-saved palette
+  if (html.includes('<script>')) {
+    return html.replace('<script>', `${script}\n    <script>`);
+  }
   if (html.includes('</head>')) {
     return html.replace('</head>', `${script}\n  </head>`);
   }
@@ -213,6 +228,8 @@ app.post('/api/public/bootstrap', (req, res) => {
   const ban = db.getActiveBan({ sessionId, ipHash, visitorHash, deviceHash });
   const subscription = db.getSubscriptionStatus(deviceHash);
 
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
   res.json({
     sessionId,
     config: publicConfigView(config),

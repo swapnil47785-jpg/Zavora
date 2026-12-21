@@ -5,6 +5,7 @@ import type { PublicBootstrap } from '../shared/types.js';
 import {
   applyPaletteToDocument,
   loadCachedPalette,
+  markDefaultThemeSeen,
   normalizeHex,
   saveCachedPalette,
   type ThemePalette,
@@ -74,32 +75,50 @@ export default function App() {
       if (persist) saveCachedPalette(merged);
       return merged;
     });
-    if (!isManualThemeSet() && (next.defaultTheme === 'dark' || next.defaultTheme === 'light')) {
-      setTheme(next.defaultTheme);
+    if (next.defaultTheme === 'dark' || next.defaultTheme === 'light') {
+      const defaultChanged = persist ? markDefaultThemeSeen(next.defaultTheme) : false;
+      if (defaultChanged || !isManualThemeSet()) {
+        setTheme(next.defaultTheme);
+      }
     }
   }, []);
 
-  // Ensure /zavora-ops also loads saved DB colors even on a fresh browser or after restart
+  // Always pull the latest saved DB colors (no-store) on boot, tab resume, and Chrome bfcache restore
   useEffect(() => {
-    if (!isAdminRoute) return;
     let active = true;
-    fetch(apiUrl('/api/public/theme'))
-      .then((res) =>
-        res.ok
-          ? parseJsonSafe<Partial<ThemePalette>>(res)
-          : Promise.resolve({ data: null, isHtmlFallback: false })
-      )
-      .then(({ data }) => {
-        if (!active || !data) return;
-        syncPalette(data, true);
-      })
-      .catch(() => {
-        // ignore network error; cached palette remains active
-      });
+    const refreshTheme = () => {
+      fetch(apiUrl('/api/public/theme'), { cache: 'no-store' })
+        .then((res) =>
+          res.ok
+            ? parseJsonSafe<Partial<ThemePalette>>(res)
+            : Promise.resolve({ data: null, isHtmlFallback: false })
+        )
+        .then(({ data }) => {
+          if (!active || !data) return;
+          syncPalette(data, true);
+        })
+        .catch(() => {
+          // ignore network error; cached or server-injected palette remains active
+        });
+    };
+
+    refreshTheme();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refreshTheme();
+    };
+    const onPageShow = () => {
+      refreshTheme();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onPageShow);
+
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onPageShow);
     };
-  }, [isAdminRoute, syncPalette]);
+  }, [syncPalette]);
 
   const navigate = (next: string) => {
     if (next === route) return;

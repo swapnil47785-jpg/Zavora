@@ -48,7 +48,30 @@ export function hexToSoftRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+const DEFAULT_THEME_SEEN_KEY = 'zavora_default_theme_seen';
+
+export function getServerInjectedPalette(): ThemePalette | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = (window as unknown as { __ZAVORA_INITIAL_PALETTE__?: Partial<ThemePalette> })
+      .__ZAVORA_INITIAL_PALETTE__;
+    if (!raw || typeof raw !== 'object') return null;
+    return {
+      defaultTheme: raw.defaultTheme === 'dark' ? 'dark' : 'light',
+      accentColor: normalizeHex(raw.accentColor, DEFAULT_PALETTE.accentColor),
+      accentColorDark: normalizeHex(raw.accentColorDark, DEFAULT_PALETTE.accentColorDark),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function loadCachedPalette(): ThemePalette {
+  const serverPalette = getServerInjectedPalette();
+  if (serverPalette) {
+    saveCachedPalette(serverPalette);
+    return serverPalette;
+  }
   try {
     const raw = localStorage.getItem(PALETTE_STORAGE_KEY);
     if (!raw) return DEFAULT_PALETTE;
@@ -74,6 +97,21 @@ export function saveCachedPalette(palette: ThemePalette): void {
   } catch {
     // ignore storage quota errors
   }
+}
+
+export function markDefaultThemeSeen(defaultTheme: 'light' | 'dark'): boolean {
+  try {
+    const prev = localStorage.getItem(DEFAULT_THEME_SEEN_KEY);
+    if (prev !== defaultTheme) {
+      localStorage.setItem(DEFAULT_THEME_SEEN_KEY, defaultTheme);
+      localStorage.removeItem('zavora_theme_manual');
+      localStorage.setItem('zavora_theme', defaultTheme);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 export function applyPaletteToDocument(palette: ThemePalette, theme: 'light' | 'dark'): void {

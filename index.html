@@ -13,19 +13,43 @@
     <script>
       (function () {
         try {
+          var normHex = function (raw, fb) {
+            if (typeof raw !== 'string') return fb;
+            var t = raw.trim();
+            if (/^#[0-9a-fA-F]{6}$/.test(t)) return t.toUpperCase();
+            if (/^#[0-9a-fA-F]{3}$/.test(t)) {
+              return ('#' + t[1] + t[1] + t[2] + t[2] + t[3] + t[3]).toUpperCase();
+            }
+            return fb;
+          };
+          var serverP = window.__ZAVORA_INITIAL_PALETTE__;
           var pRaw = localStorage.getItem('zavora_palette');
-          var p = pRaw ? JSON.parse(pRaw) : null;
+          var cachedP = pRaw ? JSON.parse(pRaw) : null;
+          var p = (serverP && typeof serverP === 'object') ? {
+            defaultTheme: serverP.defaultTheme === 'dark' ? 'dark' : 'light',
+            accentColor: normHex(serverP.accentColor, '#0E6F78'),
+            accentColorDark: normHex(serverP.accentColorDark, '#2FA8B2'),
+          } : cachedP;
+          if (serverP && typeof serverP === 'object') {
+            localStorage.setItem('zavora_palette', JSON.stringify(p));
+            var prevDefault = localStorage.getItem('zavora_default_theme_seen');
+            if (prevDefault !== p.defaultTheme) {
+              localStorage.setItem('zavora_default_theme_seen', p.defaultTheme);
+              localStorage.removeItem('zavora_theme_manual');
+              localStorage.setItem('zavora_theme', p.defaultTheme);
+            }
+          }
           var manual = localStorage.getItem('zavora_theme_manual') === '1';
           var savedTheme = localStorage.getItem('zavora_theme');
           var theme = manual && (savedTheme === 'dark' || savedTheme === 'light')
             ? savedTheme
-            : (p && p.defaultTheme === 'dark' ? 'dark' : (savedTheme === 'dark' ? 'dark' : 'light'));
+            : (p && p.defaultTheme === 'dark' ? 'dark' : (p && p.defaultTheme === 'light' ? 'light' : (savedTheme === 'dark' ? 'dark' : 'light')));
           var isDark = theme === 'dark';
           if (isDark) document.documentElement.classList.add('dark');
           else document.documentElement.classList.remove('dark');
           var hex = isDark
-            ? (p && /^#[0-9a-fA-F]{6}$/.test(p.accentColorDark) ? p.accentColorDark : '#2FA8B2')
-            : (p && /^#[0-9a-fA-F]{6}$/.test(p.accentColor) ? p.accentColor : '#0E6F78');
+            ? normHex(p && p.accentColorDark, '#2FA8B2')
+            : normHex(p && p.accentColor, '#0E6F78');
           var n = hex.slice(1);
           var r = parseInt(n.slice(0, 2), 16);
           var g = parseInt(n.slice(2, 4), 16);

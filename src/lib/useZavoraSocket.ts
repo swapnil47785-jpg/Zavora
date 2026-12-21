@@ -507,6 +507,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
 
     fetch(apiUrl('/api/public/bootstrap'), {
       method: 'POST',
+      cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
       body: JSON.stringify({
