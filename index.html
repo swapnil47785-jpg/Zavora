@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>ZAVORA — Anonymous One-to-One Text Chat</title>
+    <meta name="description" content="Anonymous real-time one-to-one text chat platform with zero-history casual conversations, voluntary matching preferences, automated safety filters, and a private administration console." />
+    <meta property="og:title" content="ZAVORA — Anonymous One-to-One Text Chat" />
+    <meta property="og:description" content="Anonymous real-time one-to-one text chat platform with zero-history casual conversations, voluntary matching preferences, automated safety filters, and a private administration console." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#F3F6F6" />
+    <script>
+      (function () {
+        try {
+          var pRaw = localStorage.getItem('zavora_palette');
+          var p = pRaw ? JSON.parse(pRaw) : null;
+          var manual = localStorage.getItem('zavora_theme_manual') === '1';
+          var savedTheme = localStorage.getItem('zavora_theme');
+          var theme = manual && (savedTheme === 'dark' || savedTheme === 'light')
+            ? savedTheme
+            : (p && p.defaultTheme === 'dark' ? 'dark' : (savedTheme === 'dark' ? 'dark' : 'light'));
+          var isDark = theme === 'dark';
+          if (isDark) document.documentElement.classList.add('dark');
+          else document.documentElement.classList.remove('dark');
+          var hex = isDark
+            ? (p && /^#[0-9a-fA-F]{6}$/.test(p.accentColorDark) ? p.accentColorDark : '#2FA8B2')
+            : (p && /^#[0-9a-fA-F]{6}$/.test(p.accentColor) ? p.accentColor : '#0E6F78');
+          var n = hex.slice(1);
+          var r = parseInt(n.slice(0, 2), 16);
+          var g = parseInt(n.slice(2, 4), 16);
+          var b = parseInt(n.slice(4, 6), 16);
+          var hr = isDark ? Math.min(255, Math.round(r + (255 - r) * 0.16)) : Math.max(0, Math.round(r * 0.82));
+          var hg = isDark ? Math.min(255, Math.round(g + (255 - g) * 0.16)) : Math.max(0, Math.round(g * 0.82));
+          var hb = isDark ? Math.min(255, Math.round(b + (255 - b) * 0.16)) : Math.max(0, Math.round(b * 0.82));
+          var toH = function (v) { return v.toString(16).padStart(2, '0'); };
+          var root = document.documentElement.style;
+          root.setProperty('--zavora-accent', hex);
+          root.setProperty('--zavora-accent-hover', '#' + toH(hr) + toH(hg) + toH(hb));
+          root.setProperty('--zavora-accent-soft', 'rgba(' + r + ',' + g + ',' + b + ',' + (isDark ? 0.18 : 0.1) + ')');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', isDark ? '#0A0F13' : '#F3F6F6');
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#F3F6F6] text-[#0D1B21] dark:bg-[#0A0F13] dark:text-[#EDF3F5] antialiased selection:bg-[var(--zavora-accent-soft)] selection:text-[#0D1B21] dark:selection:text-[#EDF3F5]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

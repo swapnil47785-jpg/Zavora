@@ -1,0 +1,1030 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { createServer as createViteServer } from 'vite';
+import type { AdminStatsSummary, NoticeItem, SiteConfig } from './shared/types.js';
+import { db } from './server/db.js';
+import { RealtimeEngine } from './server/realtime.js';
+import {
+  checkRateLimit,
+  extractClientIp,
+  extractCountry,
+  generateToken,
+  hashIdentifier,
+  hashPassword,
+  hashToken,
+  isValidOrigin,
+  parseCookieValue,
+  safeCompare,
+  sanitizeHexColor,
+  sanitizeUrl,
+  verifyPassword,
+} from './server/security.js';
+import { buildOtpAuthUri, generateTotpSecret, verifyTotp } from './server/totp.js';
+
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Pending 2FA login challenges held strictly in server memory (5-min expiry)
+const pendingTotpChallenges = new Map<
+  string,
+  { adminId: string; username: string; ipHash: string; expiresAt: number }
+>();
+
+const app = express();
+if (process.env.TRUST_PROXY !== 'false') {
+  app.set('trust proxy', 1);
+}
+
+app.use(express.json({ limit: '256kb' }));
+
+// Baseline security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-XSS-Protection', '0');
+  next();
+});
+
+const httpServer = http.createServer(app);
+const realtime = new RealtimeEngine(httpServer);
+
+// Periodic retention cleanup (every hour)
+setInterval(() => {
+  try {
+    db.runRetentionCleanup();
+  } catch (err) {
+    console.error('Retention cleanup failed:', err);
+  }
+}, 60 * 60 * 1000).unref();
+
+function publicConfigView(config: SiteConfig) {
+  return {
+    siteEnabled: config.siteEnabled,
+    chatEnabled: config.chatEnabled,
+    matchmakingEnabled: config.matchmakingEnabled,
+    maintenanceMode: config.maintenanceMode,
+    maintenanceMessage: config.maintenanceMessage,
+    siteName: config.siteName,
+    logoPreset: config.logoPreset,
+    logoUrl: config.logoUrl,
+    defaultTheme: config.defaultTheme,
+    accentColor: config.accentColor,
+    accentColorDark: config.accentColorDark,
+    heroHeadline: config.heroHeadline,
+    heroSubheadline: config.heroSubheadline,
+    announcementBanner: config.announcementBanner,
+    officialWarning: config.officialWarning,
+    allowRegionMatching: config.allowRegionMatching,
+    allowGenderFilter: config.allowGenderFilter,
+    defaultRegionCode: config.defaultRegionCode,
+    defaultRegionName: config.defaultRegionName,
+    maxMessageLength: config.maxMessageLength,
+    requireAgeConfirm: config.requireAgeConfirm,
+    reportRetentionDays: config.reportRetentionDays,
+    subscriptionEnabled: config.subscriptionEnabled,
+    dailyFreeMessageLimit: config.dailyFreeMessageLimit,
+    subscriptionAutoUnlock: config.subscriptionAutoUnlock,
+    bkashNumber: config.bkashNumber,
+    bkashInstructions: config.bkashInstructions,
+    subscriptionPlans: config.subscriptionPlans,
+  };
+}
+
+// ==========================================
+// PUBLIC API ROUTES
+// ==========================================
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    uptimeSeconds: Math.round(process.uptime()),
+    ...realtime.getLiveCounts(),
+  });
+});
+
+app.get('/api/public/theme', (_req, res) => {
+  const config = db.getConfig();
+  res.json({
+    defaultTheme: config.defaultTheme,
+    accentColor: config.accentColor,
+    accentColorDark: config.accentColorDark,
+    siteName: config.siteName,
+  });
+});
+
+app.post('/api/public/bootstrap', (req, res) => {
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`boot:${ipHash}`, 60, 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'Too many requests. Please slow down.' });
+    return;
+  }
+
+  const rawSession = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+  const rawVisitor = typeof req.body?.visitorKey === 'string' ? req.body.visitorKey.trim() : '';
+  const rawDeviceBody = typeof req.body?.deviceKey === 'string' ? req.body.deviceKey.trim() : '';
+  const cookieDevice = parseCookieValue(req.headers.cookie, 'zavora_did') || '';
+
+  const sessionId = /^[a-zA-Z0-9_-]{16,64}$/.test(rawSession)
+    ? rawSession
+    : generateToken(16);
+  const validVisitor = /^[a-zA-Z0-9_-]{12,80}$/.test(rawVisitor) ? rawVisitor : sessionId;
+  const visitorHash = hashIdentifier(validVisitor);
+
+  const deviceKey =
+    /^[a-zA-Z0-9_-]{16,96}$/.test(cookieDevice)
+      ? cookieDevice
+      : /^[a-zA-Z0-9_-]{16,96}$/.test(rawDeviceBody)
+        ? rawDeviceBody
+        : generateToken(24);
+  const deviceHash = hashIdentifier(`dev:${deviceKey}`);
+
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const cookieParts = [
+    `zavora_did=${encodeURIComponent(deviceKey)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${365 * 86400}`,
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (isHttps) {
+    cookieParts.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', cookieParts.join('; '));
+
+  const country = extractCountry(req.headers);
+
+  db.upsertVisitorSession({
+    sessionId,
+    visitorHash,
+    deviceHash,
+    ipHash,
+    countryCode: country.code,
+    countryName: country.name,
+    recordVisit: Boolean(req.body?.recordVisit),
+  });
+
+  const config = db.getConfig();
+  const notices = db.getActiveNotices();
+  const ban = db.getActiveBan({ sessionId, ipHash, visitorHash, deviceHash });
+  const subscription = db.getSubscriptionStatus(deviceHash);
+
+  res.json({
+    sessionId,
+    config: publicConfigView(config),
+    visitorCountryCode: country.code,
+    visitorCountryName: country.name,
+    ...realtime.getLiveCountsIncludingDevice(deviceHash),
+    strangersOnlineCount: realtime.getOtherOnlineCount(deviceHash),
+    notices,
+    ban,
+    subscription,
+  });
+});
+
+app.post('/api/public/subscribe', (req, res) => {
+  if (!isValidOrigin(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
+    return;
+  }
+  const config = db.getConfig();
+  if (!config.subscriptionEnabled) {
+    res.status(400).json({ error: 'Subscriptions are currently disabled.' });
+    return;
+  }
+
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`sub:${ipHash}`, 10, 15 * 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'Too many submissions. Please wait a few minutes.' });
+    return;
+  }
+
+  const rawSession = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+  const rawDeviceBody = typeof req.body?.deviceKey === 'string' ? req.body.deviceKey.trim() : '';
+  const cookieDevice = parseCookieValue(req.headers.cookie, 'zavora_did') || '';
+  const deviceKey =
+    /^[a-zA-Z0-9_-]{16,96}$/.test(cookieDevice)
+      ? cookieDevice
+      : /^[a-zA-Z0-9_-]{16,96}$/.test(rawDeviceBody)
+        ? rawDeviceBody
+        : '';
+  if (!deviceKey) {
+    res.status(400).json({ error: 'Device session not found. Please reload the page and try again.' });
+    return;
+  }
+  const deviceHash = hashIdentifier(`dev:${deviceKey}`);
+  const sessionId = /^[a-zA-Z0-9_-]{16,64}$/.test(rawSession) ? rawSession : deviceKey.slice(0, 24);
+
+  const planId = String(req.body?.planId || '').trim();
+  const plan = config.subscriptionPlans.find((p) => p.id === planId);
+  if (!plan) {
+    res.status(400).json({ error: 'Please select a valid subscription plan.' });
+    return;
+  }
+
+  const senderNumberRaw = String(req.body?.senderNumber || '').replace(/[\s-]/g, '');
+  if (!/^(\+?880|0)1[3-9]\d{8}$/.test(senderNumberRaw)) {
+    res.status(400).json({ error: 'Enter a valid bKash mobile number (e.g. 017XXXXXXXX).' });
+    return;
+  }
+  const normalizedPhone = senderNumberRaw.startsWith('+880')
+    ? `0${senderNumberRaw.slice(4)}`
+    : senderNumberRaw.startsWith('880')
+      ? `0${senderNumberRaw.slice(3)}`
+      : senderNumberRaw;
+
+  const transactionId = String(req.body?.transactionId || '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{6,24}$/.test(transactionId)) {
+    res.status(400).json({ error: 'Enter a valid bKash Transaction ID (6-24 letters/numbers).' });
+    return;
+  }
+
+  const result = db.createSubscriptionPayment({
+    deviceHash,
+    sessionId,
+    plan,
+    senderNumber: normalizedPhone,
+    transactionId,
+    autoUnlock: config.subscriptionAutoUnlock,
+  });
+
+  if (result.duplicate) {
+    res.status(409).json({ error: 'This Transaction ID has already been used.' });
+    return;
+  }
+
+  realtime.notifySubscriptionUpdate(deviceHash, result.status);
+  res.status(201).json({
+    ok: true,
+    paymentId: result.paymentId,
+    unlocked: config.subscriptionAutoUnlock,
+    subscription: result.status,
+    message: config.subscriptionAutoUnlock
+      ? `Subscription unlocked! Enjoy unlimited messaging for ${plan.days} day${plan.days === 1 ? '' : 's'}.`
+      : 'Payment submitted! Waiting for admin verification.',
+  });
+});
+
+app.get('/api/public/notices', (_req, res) => {
+  res.json({ notices: db.getActiveNotices() });
+});
+
+app.post('/api/public/appeals', (req, res) => {
+  if (!isValidOrigin(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
+    return;
+  }
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`appeal:${ipHash}`, 5, 15 * 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'Too many appeal submissions. Please try again later.' });
+    return;
+  }
+
+  const banId = String(req.body?.banId || '').trim().toUpperCase();
+  const reason = String(req.body?.reason || '').trim();
+  const contactNote = String(req.body?.contactNote || '').trim();
+
+  if (!/^BAN-[A-Z0-9]{6,12}$/.test(banId)) {
+    res.status(400).json({ error: 'Please provide a valid Ban ID (for example: BAN-A1B2C3D4).' });
+    return;
+  }
+  if (reason.length < 15) {
+    res.status(400).json({ error: 'Please write at least a brief explanation (15+ characters).' });
+    return;
+  }
+
+  const appealId = db.createAppeal(banId, reason, contactNote);
+  res.status(201).json({
+    ok: true,
+    appealId,
+    message: `Appeal ${appealId} received. Our moderation team reviews appeals carefully.`,
+  });
+});
+
+app.post('/api/public/support', (req, res) => {
+  if (!isValidOrigin(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
+    return;
+  }
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`support:${ipHash}`, 6, 15 * 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'Too many inquiries submitted. Please try again later.' });
+    return;
+  }
+
+  const category = String(req.body?.category || 'General').trim();
+  const subject = String(req.body?.subject || '').trim();
+  const message = String(req.body?.message || '').trim();
+
+  if (subject.length < 4 || message.length < 12) {
+    res.status(400).json({ error: 'Please include a short subject and message (12+ characters).' });
+    return;
+  }
+
+  const result = db.createSupportTicket(category, subject, message);
+  res.status(201).json({
+    ok: true,
+    ...result,
+    message: `Inquiry ${result.id} logged. Reference code: ${result.replyRef}.`,
+  });
+});
+
+// ==========================================
+// PRIVATE ADMIN AUTH & AUTHORIZATION
+// ==========================================
+
+interface AdminAuthedRequest extends Request {
+  admin?: { adminId: string; username: string; tokenHash: string; isEnvAdmin: boolean };
+}
+
+function getEnvPasscode(): string {
+  return (process.env.ADMIN_PASSCODE || '').trim();
+}
+
+function getEnvUsername(): string {
+  return (process.env.ADMIN_USERNAME || 'admin').trim() || 'admin';
+}
+
+function requireAdmin(req: AdminAuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const token = header.slice(7).trim();
+  if (token.length < 20) {
+    res.status(401).json({ error: 'Invalid session token.' });
+    return;
+  }
+  const tokenHash = hashToken(token);
+  const session = db.getAdminSession(tokenHash);
+  if (!session) {
+    res.status(401).json({ error: 'Session expired or invalid.' });
+    return;
+  }
+  req.admin = {
+    adminId: session.adminId,
+    username: session.username,
+    tokenHash,
+    isEnvAdmin: session.adminId === 'env_admin',
+  };
+  next();
+}
+
+app.get('/api/admin/status', (_req, res) => {
+  const envPasscodeSet = getEnvPasscode().length > 0;
+  const dbAdminCount = db.countAdmins();
+  res.json({
+    needsSetup: !envPasscodeSet && dbAdminCount === 0,
+    envPasscodeActive: envPasscodeSet,
+  });
+});
+
+// One-time bootstrap setup when ADMIN_PASSCODE env var is empty and no DB admin exists
+app.post('/api/admin/bootstrap', (req, res) => {
+  if (!isValidOrigin(req)) {
+    res.status(403).json({ error: 'Invalid origin.' });
+    return;
+  }
+  if (getEnvPasscode().length > 0) {
+    res.status(403).json({ error: 'Admin access is configured via environment secret.' });
+    return;
+  }
+  if (db.countAdmins() > 0) {
+    res.status(403).json({ error: 'Administrator account is already initialized.' });
+    return;
+  }
+
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`adm_boot:${ipHash}`, 5, 15 * 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'Too many attempts. Wait before retrying.' });
+    return;
+  }
+
+  const username = String(req.body?.username || 'admin').trim();
+  const password = String(req.body?.password || '');
+
+  if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+    res.status(400).json({ error: 'Username must be 3-32 letters, numbers, dots, or underscores.' });
+    return;
+  }
+  if (password.length < 10) {
+    res.status(400).json({ error: 'Password must be at least 10 characters long.' });
+    return;
+  }
+
+  const passwordHash = hashPassword(password);
+  const admin = db.createAdmin(username, passwordHash);
+  const rawToken = generateToken(32);
+  db.createAdminSession(hashToken(rawToken), admin.id, admin.username, ipHash, 12);
+  db.logAudit(admin.username, 'admin.bootstrap', 'admin_user', admin.id, 'Initial admin claimed');
+
+  res.status(201).json({
+    token: rawToken,
+    username: admin.username,
+    totpEnabled: false,
+  });
+});
+
+app.post('/api/admin/login', (req, res) => {
+  if (!isValidOrigin(req)) {
+    res.status(403).json({ error: 'Invalid origin.' });
+    return;
+  }
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`adm_login:${ipHash}`, 8, 15 * 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({
+      error: `Too many failed login attempts. Try again in ${rate.retryAfterSeconds} seconds.`,
+    });
+    return;
+  }
+
+  const username = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+
+  if (!username || !password) {
+    res.status(400).json({ error: 'Username and password are required.' });
+    return;
+  }
+
+  // Env passcode override always takes precedence when set
+  const envPass = getEnvPasscode();
+  const envUser = getEnvUsername();
+  if (envPass.length > 0 && username.toLowerCase() === envUser.toLowerCase() && safeCompare(password, envPass)) {
+    // Ensure a mirror row exists for session FK integrity
+    let envAdmin = db.getAdminByUsername(envUser);
+    if (!envAdmin) {
+      envAdmin = db.createAdmin(envUser, hashPassword(envPass));
+    }
+    if (envAdmin.totpEnabled && envAdmin.totpSecret) {
+      const challengeId = generateToken(24);
+      pendingTotpChallenges.set(challengeId, {
+        adminId: envAdmin.id,
+        username: envAdmin.username,
+        ipHash,
+        expiresAt: Date.now() + 5 * 60_000,
+      });
+      res.json({ requiresTotp: true, challengeId });
+      return;
+    }
+
+    const rawToken = generateToken(32);
+    db.createAdminSession(hashToken(rawToken), envAdmin.id, envAdmin.username, ipHash, 12);
+    db.updateAdminLogin(envAdmin.id);
+    db.logAudit(envAdmin.username, 'admin.login', 'session', envAdmin.id, 'Authenticated via env passcode');
+    res.json({ token: rawToken, username: envAdmin.username, totpEnabled: envAdmin.totpEnabled });
+    return;
+  }
+
+  const admin = db.getAdminByUsername(username);
+  if (!admin || !verifyPassword(password, admin.passwordHash)) {
+    res.status(401).json({ error: 'Invalid credentials.' });
+    return;
+  }
+
+  if (admin.totpEnabled && admin.totpSecret) {
+    const challengeId = generateToken(24);
+    pendingTotpChallenges.set(challengeId, {
+      adminId: admin.id,
+      username: admin.username,
+      ipHash,
+      expiresAt: Date.now() + 5 * 60_000,
+    });
+    res.json({ requiresTotp: true, challengeId });
+    return;
+  }
+
+  const rawToken = generateToken(32);
+  db.createAdminSession(hashToken(rawToken), admin.id, admin.username, ipHash, 12);
+  db.updateAdminLogin(admin.id);
+  db.logAudit(admin.username, 'admin.login', 'session', admin.id, 'Authenticated');
+  res.json({ token: rawToken, username: admin.username, totpEnabled: admin.totpEnabled });
+});
+
+app.post('/api/admin/login/totp', (req, res) => {
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`adm_totp:${ipHash}`, 8, 15 * 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'Too many verification attempts.' });
+    return;
+  }
+
+  const challengeId = String(req.body?.challengeId || '').trim();
+  const code = String(req.body?.code || '').trim();
+  const challenge = pendingTotpChallenges.get(challengeId);
+
+  if (!challenge || challenge.expiresAt < Date.now()) {
+    pendingTotpChallenges.delete(challengeId);
+    res.status(401).json({ error: 'Verification challenge expired. Please sign in again.' });
+    return;
+  }
+
+  const admin = db.getAdminById(challenge.adminId);
+  if (!admin || !admin.totpSecret) {
+    res.status(401).json({ error: 'Two-factor configuration not found.' });
+    return;
+  }
+
+  let valid = verifyTotp(admin.totpSecret, code);
+  if (!valid && code.length >= 8) {
+    const hashedCandidate = hashToken(code.toUpperCase());
+    const idx = admin.recoveryCodesHash.indexOf(hashedCandidate);
+    if (idx !== -1) {
+      valid = true;
+      const remaining = admin.recoveryCodesHash.filter((_, i) => i !== idx);
+      db.setAdminTotp(admin.id, true, admin.totpSecret, remaining);
+    }
+  }
+
+  if (!valid) {
+    res.status(401).json({ error: 'Invalid verification code.' });
+    return;
+  }
+
+  pendingTotpChallenges.delete(challengeId);
+  const rawToken = generateToken(32);
+  db.createAdminSession(hashToken(rawToken), admin.id, admin.username, ipHash, 12);
+  db.updateAdminLogin(admin.id);
+  db.logAudit(admin.username, 'admin.login_totp', 'session', admin.id, 'Authenticated with 2FA');
+  res.json({ token: rawToken, username: admin.username, totpEnabled: true });
+});
+
+app.post('/api/admin/logout', requireAdmin, (req: AdminAuthedRequest, res) => {
+  if (req.admin) {
+    db.deleteAdminSession(req.admin.tokenHash);
+    db.logAudit(req.admin.username, 'admin.logout', 'session', req.admin.adminId, '');
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/me', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const admin = db.getAdminById(req.admin!.adminId);
+  res.json({
+    username: req.admin!.username,
+    totpEnabled: Boolean(admin?.totpEnabled),
+    lastLoginAt: admin?.lastLoginAt || null,
+  });
+});
+
+app.post('/api/admin/totp/setup', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const secret = generateTotpSecret(20);
+  const otpauthUri = buildOtpAuthUri(req.admin!.username, 'ZAVORA Admin', secret);
+  res.json({ secret, otpauthUri });
+});
+
+app.post('/api/admin/totp/enable', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const secret = String(req.body?.secret || '').trim();
+  const code = String(req.body?.code || '').trim();
+  if (!secret || !verifyTotp(secret, code)) {
+    res.status(400).json({ error: 'Verification code did not match. Please try again.' });
+    return;
+  }
+  const recoveryCodes = Array.from({ length: 6 }, () =>
+    generateToken(5).toUpperCase()
+  );
+  db.setAdminTotp(
+    req.admin!.adminId,
+    true,
+    secret,
+    recoveryCodes.map((c) => hashToken(c))
+  );
+  db.logAudit(req.admin!.username, 'admin.totp_enabled', 'admin_user', req.admin!.adminId, '');
+  res.json({ ok: true, recoveryCodes });
+});
+
+app.post('/api/admin/totp/disable', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const password = String(req.body?.password || '');
+  const admin = db.getAdminById(req.admin!.adminId);
+  if (!admin || !verifyPassword(password, admin.passwordHash)) {
+    res.status(401).json({ error: 'Password confirmation failed.' });
+    return;
+  }
+  db.setAdminTotp(admin.id, false, null, []);
+  db.logAudit(req.admin!.username, 'admin.totp_disabled', 'admin_user', admin.id, '');
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/password', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  const admin = db.getAdminById(req.admin!.adminId);
+  if (!admin || !verifyPassword(currentPassword, admin.passwordHash)) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+  if (newPassword.length < 10) {
+    res.status(400).json({ error: 'New password must be at least 10 characters.' });
+    return;
+  }
+  db.updateAdminPassword(admin.id, hashPassword(newPassword));
+  db.logAudit(req.admin!.username, 'admin.password_changed', 'admin_user', admin.id, '');
+  res.json({ ok: true });
+});
+
+// ==========================================
+// ADMIN DASHBOARD, CONFIG, MODERATION APIS
+// ==========================================
+
+app.get('/api/admin/analytics', requireAdmin, (req, res) => {
+  const rawRange = String(req.query.range || '7d');
+  const range: AdminStatsSummary['range'] =
+    rawRange === '24h' || rawRange === '7d' || rawRange === '30d' || rawRange === 'all'
+      ? rawRange
+      : '7d';
+  const summary = db.getAnalytics(range, realtime.getLiveCounts());
+  res.json(summary);
+});
+
+app.get('/api/admin/health', requireAdmin, (_req, res) => {
+  const mem = process.memoryUsage();
+  res.json({
+    ok: true,
+    uptimeSeconds: Math.round(process.uptime()),
+    nodeVersion: process.version,
+    memoryRssMb: Math.round(mem.rss / 1024 / 1024),
+    memoryHeapMb: Math.round(mem.heapUsed / 1024 / 1024),
+    ...realtime.getLiveCounts(),
+    ...db.getSystemCounts(),
+  });
+});
+
+app.get('/api/admin/config', requireAdmin, (_req, res) => {
+  res.json({ config: db.getConfig() });
+});
+
+app.put('/api/admin/config', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const body = (req.body || {}) as Partial<SiteConfig>;
+  const safePatch: Partial<SiteConfig> = {
+    ...(typeof body.siteEnabled === 'boolean' ? { siteEnabled: body.siteEnabled } : {}),
+    ...(typeof body.chatEnabled === 'boolean' ? { chatEnabled: body.chatEnabled } : {}),
+    ...(typeof body.matchmakingEnabled === 'boolean' ? { matchmakingEnabled: body.matchmakingEnabled } : {}),
+    ...(typeof body.maintenanceMode === 'boolean' ? { maintenanceMode: body.maintenanceMode } : {}),
+    ...(typeof body.maintenanceMessage === 'string' ? { maintenanceMessage: body.maintenanceMessage.slice(0, 400) } : {}),
+    ...(typeof body.siteName === 'string' ? { siteName: body.siteName.trim().slice(0, 32) || 'ZAVORA' } : {}),
+    ...(body.logoPreset && ['aperture', 'bridge', 'monogram', 'custom'].includes(body.logoPreset)
+      ? { logoPreset: body.logoPreset }
+      : {}),
+    ...(typeof body.logoUrl === 'string' ? { logoUrl: sanitizeUrl(body.logoUrl) } : {}),
+    ...(body.defaultTheme === 'light' || body.defaultTheme === 'dark' ? { defaultTheme: body.defaultTheme } : {}),
+    ...(typeof body.accentColor === 'string' ? { accentColor: sanitizeHexColor(body.accentColor, '#0E6F78') } : {}),
+    ...(typeof body.accentColorDark === 'string'
+      ? { accentColorDark: sanitizeHexColor(body.accentColorDark, '#2FA8B2') }
+      : {}),
+    ...(typeof body.heroHeadline === 'string' ? { heroHeadline: body.heroHeadline.trim().slice(0, 140) } : {}),
+    ...(typeof body.heroSubheadline === 'string' ? { heroSubheadline: body.heroSubheadline.trim().slice(0, 320) } : {}),
+    ...(typeof body.announcementBanner === 'string'
+      ? { announcementBanner: body.announcementBanner.trim().slice(0, 260) }
+      : {}),
+    ...(typeof body.officialWarning === 'string' ? { officialWarning: body.officialWarning.trim().slice(0, 260) } : {}),
+    ...(typeof body.allowRegionMatching === 'boolean' ? { allowRegionMatching: body.allowRegionMatching } : {}),
+    ...(typeof body.allowGenderFilter === 'boolean' ? { allowGenderFilter: body.allowGenderFilter } : {}),
+    ...(typeof body.defaultRegionCode === 'string'
+      ? { defaultRegionCode: body.defaultRegionCode.trim().toUpperCase().slice(0, 2) || 'BD' }
+      : {}),
+    ...(typeof body.defaultRegionName === 'string'
+      ? { defaultRegionName: body.defaultRegionName.trim().slice(0, 48) || 'Bangladesh' }
+      : {}),
+    ...(body.maxMessageLength !== undefined ? { maxMessageLength: Number(body.maxMessageLength) } : {}),
+    ...(body.rateLimitPerMinute !== undefined ? { rateLimitPerMinute: Number(body.rateLimitPerMinute) } : {}),
+    ...(body.sessionTtlMinutes !== undefined ? { sessionTtlMinutes: Number(body.sessionTtlMinutes) } : {}),
+    ...(typeof body.requireAgeConfirm === 'boolean' ? { requireAgeConfirm: body.requireAgeConfirm } : {}),
+    ...(typeof body.autoFilterLinks === 'boolean' ? { autoFilterLinks: body.autoFilterLinks } : {}),
+    ...(typeof body.autoFilterPhones === 'boolean' ? { autoFilterPhones: body.autoFilterPhones } : {}),
+    ...(typeof body.autoFilterEmails === 'boolean' ? { autoFilterEmails: body.autoFilterEmails } : {}),
+    ...(typeof body.autoFilterHandles === 'boolean' ? { autoFilterHandles: body.autoFilterHandles } : {}),
+    ...(Array.isArray(body.bannedWords) ? { bannedWords: body.bannedWords } : {}),
+    ...(body.reportRetentionDays !== undefined ? { reportRetentionDays: Number(body.reportRetentionDays) } : {}),
+    ...(typeof body.autoBanEnabled === 'boolean' ? { autoBanEnabled: body.autoBanEnabled } : {}),
+    ...(typeof body.autoBanPermanent === 'boolean' ? { autoBanPermanent: body.autoBanPermanent } : {}),
+    ...(body.autoBanWarningThreshold !== undefined
+      ? { autoBanWarningThreshold: Number(body.autoBanWarningThreshold) }
+      : {}),
+    ...(typeof body.subscriptionEnabled === 'boolean' ? { subscriptionEnabled: body.subscriptionEnabled } : {}),
+    ...(body.dailyFreeMessageLimit !== undefined
+      ? { dailyFreeMessageLimit: Number(body.dailyFreeMessageLimit) }
+      : {}),
+    ...(typeof body.subscriptionAutoUnlock === 'boolean'
+      ? { subscriptionAutoUnlock: body.subscriptionAutoUnlock }
+      : {}),
+    ...(typeof body.bkashNumber === 'string' ? { bkashNumber: body.bkashNumber.trim().slice(0, 32) } : {}),
+    ...(typeof body.bkashInstructions === 'string'
+      ? { bkashInstructions: body.bkashInstructions.trim().slice(0, 600) }
+      : {}),
+    ...(Array.isArray(body.subscriptionPlans) ? { subscriptionPlans: body.subscriptionPlans } : {}),
+  };
+
+  const updated = db.updateConfig(safePatch);
+  db.logAudit(
+    req.admin!.username,
+    'config.updated',
+    'site_config',
+    '1',
+    `Keys: ${Object.keys(safePatch).join(', ')}`
+  );
+  realtime.broadcastConfigAndNotices();
+  res.json({ config: updated });
+});
+
+app.get('/api/admin/sessions', requireAdmin, (_req, res) => {
+  const sessions = db.getSessionsForAdmin(realtime.getLiveSessionStateMap());
+  res.json({ sessions });
+});
+
+app.post('/api/admin/sessions/:id/disconnect', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  realtime.disconnectSession(id, 'Your session was disconnected by moderation.');
+  db.logAudit(req.admin!.username, 'session.disconnect', 'session', id.slice(0, 8), '');
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/sessions/:id/ban', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const row = db.getSessionRow(id);
+  if (!row) {
+    res.status(404).json({ error: 'Session not found.' });
+    return;
+  }
+  const banType = req.body?.banType === 'permanent' ? 'permanent' : 'temporary';
+  const durationHours = Math.max(1, Math.min(24 * 365, Number(req.body?.durationHours || 24)));
+  const reason = String(req.body?.reason || 'Community guideline violation').slice(0, 260);
+  const deviceHash = row.deviceHash || db.getDeviceHashForSession(row.id);
+  const ban = db.createBan({
+    sessionId: row.id,
+    ipHash: row.ipHash,
+    visitorHash: row.visitorHash,
+    deviceHash,
+    reason,
+    banType,
+    durationHours,
+    createdBy: req.admin!.username,
+  });
+  realtime.notifyBanByDevice(
+    { sessionId: row.id, ipHash: row.ipHash, visitorHash: row.visitorHash, deviceHash },
+    ban
+  );
+  db.logAudit(
+    req.admin!.username,
+    `session.ban_${banType}`,
+    'session',
+    id.slice(0, 8),
+    `${ban.banId}: ${reason}`
+  );
+  res.json({ ok: true, ban });
+});
+
+app.post('/api/admin/sessions/:id/unban', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  db.liftBansForSession(id);
+  db.logAudit(req.admin!.username, 'session.unban', 'session', id.slice(0, 8), '');
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/flagged', requireAdmin, (_req, res) => {
+  res.json({ flagged: db.getFlaggedUsers() });
+});
+
+app.post('/api/admin/flagged/:id/ban', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const flagged = db.getFlaggedUserById(id);
+  if (!flagged) {
+    res.status(404).json({ error: 'Flagged user entry not found.' });
+    return;
+  }
+  const banType = req.body?.banType === 'temporary' ? 'temporary' : 'permanent';
+  const durationHours = Math.max(1, Math.min(24 * 365, Number(req.body?.durationHours || 24)));
+  const reason = String(
+    req.body?.reason ||
+      (banType === 'permanent'
+        ? 'Device permanently banned for abusive or prohibited messages.'
+        : 'Device temporarily restricted for policy violations.')
+  ).slice(0, 260);
+  const ban = db.createBan({
+    sessionId: flagged.sessionId,
+    deviceHash: flagged.deviceHash,
+    ipHash: flagged.ipHash,
+    visitorHash: flagged.visitorHash,
+    reason,
+    banType,
+    durationHours,
+    createdBy: req.admin!.username,
+  });
+  realtime.notifyBanByDevice(
+    {
+      sessionId: flagged.sessionId,
+      deviceHash: flagged.deviceHash,
+      ipHash: flagged.ipHash,
+      visitorHash: flagged.visitorHash,
+    },
+    ban
+  );
+  db.logAudit(
+    req.admin!.username,
+    `flagged.ban_${banType}`,
+    'flagged_user',
+    id,
+    `${ban.banId}: ${reason}`
+  );
+  res.json({ ok: true, ban });
+});
+
+app.post('/api/admin/flagged/:id/unban', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  db.liftBansForFlaggedUser(id);
+  db.logAudit(req.admin!.username, 'flagged.unban', 'flagged_user', id, 'Device ban lifted');
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/flagged/:id/clear', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  db.clearFlaggedUser(id);
+  db.logAudit(req.admin!.username, 'flagged.cleared', 'flagged_user', id, 'Removed from active bad-user queue');
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/subscriptions', requireAdmin, (_req, res) => {
+  res.json({ payments: db.getSubscriptionPayments() });
+});
+
+app.post('/api/admin/subscriptions/:id/action', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const action =
+    req.body?.action === 'approve' || req.body?.action === 'revoke' || req.body?.action === 'reject'
+      ? req.body.action
+      : null;
+  if (!action) {
+    res.status(400).json({ error: 'Invalid action.' });
+    return;
+  }
+  const result = db.updateSubscriptionPaymentAction(id, action);
+  if (!result) {
+    res.status(404).json({ error: 'Payment record not found.' });
+    return;
+  }
+  realtime.notifySubscriptionUpdate(result.deviceHash, result.status);
+  db.logAudit(req.admin!.username, `subscription.${action}`, 'subscription_payment', id, '');
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/reports', requireAdmin, (req, res) => {
+  const status = String(req.query.status || 'all');
+  res.json({ reports: db.getReports(status) });
+});
+
+app.get('/api/admin/reports/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const snapshot = db.getReportSnapshot(id);
+  if (!snapshot) {
+    res.status(404).json({ error: 'Report not found or expired under retention policy.' });
+    return;
+  }
+  db.logAudit(
+    req.admin!.username,
+    'report.snapshot_viewed',
+    'report',
+    id,
+    'Access-controlled review of reported message snapshot'
+  );
+  res.json(snapshot);
+});
+
+app.patch('/api/admin/reports/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const validStatuses = ['open', 'reviewing', 'resolved', 'dismissed'];
+  const status = validStatuses.includes(req.body?.status) ? req.body.status : 'resolved';
+  const note = String(req.body?.note || '').slice(0, 500);
+  db.updateReportStatus(id, status, note);
+  db.logAudit(req.admin!.username, 'report.updated', 'report', id, `Status: ${status}`);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/appeals', requireAdmin, (_req, res) => {
+  res.json({ appeals: db.getAppeals() });
+});
+
+app.patch('/api/admin/appeals/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const status = req.body?.status === 'approved' ? 'approved' : 'rejected';
+  const note = String(req.body?.note || '').slice(0, 400);
+  const ok = db.reviewAppeal(id, status, note);
+  if (!ok) {
+    res.status(404).json({ error: 'Appeal not found.' });
+    return;
+  }
+  db.logAudit(req.admin!.username, `appeal.${status}`, 'ban_appeal', id, note);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/tickets', requireAdmin, (_req, res) => {
+  res.json({ tickets: db.getSupportTickets() });
+});
+
+app.patch('/api/admin/tickets/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const status = req.body?.status === 'open' ? 'open' : 'resolved';
+  db.resolveSupportTicket(id, status);
+  db.logAudit(req.admin!.username, 'support.updated', 'support_ticket', id, status);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/notices', requireAdmin, (_req, res) => {
+  res.json({ notices: db.getAllNotices() });
+});
+
+app.post('/api/admin/notices', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const body = (req.body || {}) as Partial<NoticeItem>;
+  if (!body.title?.trim() || !body.body?.trim()) {
+    res.status(400).json({ error: 'Title and message body are required.' });
+    return;
+  }
+  const notice = db.upsertNotice({
+    title: body.title.trim(),
+    body: body.body.trim(),
+    noticeType: body.noticeType,
+    audience: body.audience,
+    severity: body.severity,
+    published: body.published,
+    startsAt: body.startsAt,
+    expiresAt: body.expiresAt,
+  });
+  db.logAudit(req.admin!.username, 'notice.created', 'notice', notice.id, notice.title);
+  realtime.broadcastConfigAndNotices();
+  res.status(201).json({ notice });
+});
+
+app.put('/api/admin/notices/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const body = (req.body || {}) as Partial<NoticeItem>;
+  if (!body.title?.trim() || !body.body?.trim()) {
+    res.status(400).json({ error: 'Title and message body are required.' });
+    return;
+  }
+  const notice = db.upsertNotice({
+    id,
+    title: body.title.trim(),
+    body: body.body.trim(),
+    noticeType: body.noticeType,
+    audience: body.audience,
+    severity: body.severity,
+    published: body.published,
+    startsAt: body.startsAt,
+    expiresAt: body.expiresAt,
+  });
+  db.logAudit(req.admin!.username, 'notice.updated', 'notice', notice.id, notice.title);
+  realtime.broadcastConfigAndNotices();
+  res.json({ notice });
+});
+
+app.delete('/api/admin/notices/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  db.deleteNotice(id);
+  db.logAudit(req.admin!.username, 'notice.deleted', 'notice', id, '');
+  realtime.broadcastConfigAndNotices();
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/audit', requireAdmin, (_req, res) => {
+  res.json({ logs: db.getAuditLogs(200) });
+});
+
+// ==========================================
+// VITE MIDDLEWARE (DEV) OR STATIC (PROD)
+// ==========================================
+
+async function startServer() {
+  if (!isProduction) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve('dist');
+    app.use(express.static(distDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api') || req.path.startsWith('/ws')) return next();
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found. Run npm run build first.');
+      }
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`ZAVORA server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start ZAVORA server:', err);
+  process.exit(1);
+});

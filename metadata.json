@@ -1,0 +1,6 @@
+{
+  "name": "ZAVORA",
+  "description": "Anonymous real-time one-to-one text chat platform with zero-history casual conversations, voluntary matching preferences, automated safety filters, and a private administration console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

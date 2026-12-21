@@ -1,0 +1,653 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  ActiveBanInfo,
+  ChatMessage,
+  ChatPhase,
+  MatchPreferences,
+  NoticeItem,
+  PartnerMeta,
+  PublicBootstrap,
+  PublicSubscriptionStatus,
+} from '../../shared/types.js';
+import { playSoftTone } from './sound.js';
+
+const DEFAULT_PREFS: MatchPreferences = {
+  scope: 'global',
+  language: 'any',
+  selfGender: 'unspecified',
+  targetGender: 'any',
+  fallbackToAny: true,
+  ageConfirmed: false,
+  interests: [],
+  university: '',
+};
+
+function getOrCreateTransientKey(storage: Storage, key: string): string {
+  try {
+    let val = storage.getItem(key);
+    if (!val || val.length < 16) {
+      const bytes = new Uint8Array(18);
+      crypto.getRandomValues(bytes);
+      val = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      storage.setItem(key, val);
+    }
+    return val;
+  } catch {
+    const bytes = new Uint8Array(18);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+}
+
+export function useZavoraSocket(soundEnabled: boolean) {
+  const [bootstrap, setBootstrap] = useState<PublicBootstrap | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [onlineCount, setOnlineCount] = useState(0);
+  const [strangersOnlineCount, setStrangersOnlineCount] = useState(0);
+  const [activeConversations, setActiveConversations] = useState(0);
+  const [waitingCount, setWaitingCount] = useState(0);
+  const [notices, setNotices] = useState<NoticeItem[]>([]);
+  const [ban, setBan] = useState<ActiveBanInfo | null>(null);
+  const [subscription, setSubscription] = useState<PublicSubscriptionStatus | null>(null);
+  const [limitPromptTick, setLimitPromptTick] = useState(0);
+
+  const [phase, setPhase] = useState<ChatPhase>('idle');
+  const [partner, setPartner] = useState<PartnerMeta | null>(null);
+  const [partnerTyping, setPartnerTyping] = useState(false);
+  const [partnerReconnecting, setPartnerReconnecting] = useState(false);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [statusNotice, setStatusNotice] = useState<string>('');
+  const [waitingSeconds, setWaitingSeconds] = useState(0);
+
+  const [preferences, setPreferences] = useState<MatchPreferences>(() => {
+    try {
+      const saved = localStorage.getItem('zavora_prefs');
+      if (saved) return { ...DEFAULT_PREFS, ...JSON.parse(saved) };
+    } catch {
+      // ignore
+    }
+    return DEFAULT_PREFS;
+  });
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const sessionIdRef = useRef<string>('');
+  const visitorKeyRef = useRef<string>('');
+  const deviceKeyRef = useRef<string>('');
+  const reconnectAttemptRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const soundRef = useRef(soundEnabled);
+  soundRef.current = soundEnabled;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('zavora_prefs', JSON.stringify(preferences));
+    } catch {
+      // ignore
+    }
+  }, [preferences]);
+
+  useEffect(() => {
+    if (phase !== 'searching') {
+      setWaitingSeconds(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setWaitingSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [phase]);
+
+  const appendSystemMessage = useCallback((body: string) => {
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sender: 'system',
+        body,
+        createdAt: Date.now(),
+        reactions: {},
+      },
+    ]);
+  }, []);
+
+  const sendRaw = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }, []);
+
+  const connectWs = useCallback(() => {
+    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const qs = new URLSearchParams({
+      sessionId: sessionIdRef.current,
+      visitorKey: visitorKeyRef.current,
+      deviceKey: deviceKeyRef.current,
+    });
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws?${qs.toString()}`);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setWsConnected(true);
+      reconnectAttemptRef.current = 0;
+    };
+
+    ws.onmessage = (event) => {
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+
+      const type = String(data.type || '');
+      switch (type) {
+        case 'session:ready': {
+          if (typeof data.sessionId === 'string') {
+            sessionIdRef.current = data.sessionId;
+            try {
+              localStorage.setItem('zavora_session_id', data.sessionId);
+            } catch {
+              // ignore
+            }
+          }
+          setOnlineCount(Number(data.onlineCount || 0));
+          setStrangersOnlineCount(Number(data.strangersOnlineCount ?? 0));
+          setActiveConversations(Number(data.activeConversations || 0));
+          setWaitingCount(Number(data.waitingCount || 0));
+          if (data.subscription) {
+            setSubscription(data.subscription as PublicSubscriptionStatus);
+          }
+          if (data.ban) {
+            setBan(data.ban as ActiveBanInfo);
+            setPhase('banned');
+          } else {
+            setBan(null);
+          }
+          break;
+        }
+
+        case 'presence:update': {
+          setOnlineCount(Number(data.onlineCount || 0));
+          setStrangersOnlineCount(Number(data.strangersOnlineCount ?? 0));
+          setActiveConversations(Number(data.activeConversations || 0));
+          setWaitingCount(Number(data.waitingCount || 0));
+          break;
+        }
+
+        case 'subscription:update': {
+          if (data.subscription) {
+            setSubscription(data.subscription as PublicSubscriptionStatus);
+          }
+          break;
+        }
+
+        case 'site:update': {
+          setBootstrap((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  config: (data.config as PublicBootstrap['config']) || prev.config,
+                  notices: Array.isArray(data.notices) ? (data.notices as NoticeItem[]) : prev.notices,
+                }
+              : prev
+          );
+          if (Array.isArray(data.notices)) {
+            setNotices(data.notices as NoticeItem[]);
+          }
+          if (data.subscription) {
+            setSubscription(data.subscription as PublicSubscriptionStatus);
+          }
+          break;
+        }
+
+        case 'queue:waiting': {
+          setPhase('searching');
+          setPartner(null);
+          setPartnerTyping(false);
+          setPartnerReconnecting(false);
+          setStatusNotice('');
+          break;
+        }
+
+        case 'queue:cancelled': {
+          setPhase('idle');
+          setStatusNotice(String(data.reason || 'Search cancelled.'));
+          break;
+        }
+
+        case 'match:found': {
+          setPhase('connected');
+          setPartner((data.partner as PartnerMeta) || null);
+          setPartnerTyping(false);
+          setPartnerReconnecting(false);
+          setStatusNotice('');
+          setMessages([
+            {
+              id: `sys_match_${Date.now()}`,
+              sender: 'system',
+              body: 'You are now connected with a stranger. Say hello — chats are anonymous and deleted when you both leave.',
+              createdAt: Date.now(),
+              reactions: {},
+            },
+          ]);
+          if (soundRef.current) playSoftTone('match');
+          break;
+        }
+
+        case 'match:restored': {
+          setPhase('connected');
+          setPartner((data.partner as PartnerMeta) || null);
+          setPartnerReconnecting(false);
+          appendSystemMessage('Connection restored.');
+          break;
+        }
+
+        case 'partner:reconnecting': {
+          setPartnerReconnecting(true);
+          break;
+        }
+
+        case 'partner:reconnected': {
+          setPartnerReconnecting(false);
+          break;
+        }
+
+        case 'chat:message': {
+          const id = String(data.id || '');
+          if (!id) break;
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === id)) return prev;
+            return [
+              ...prev,
+              {
+                id,
+                sender: 'stranger',
+                body: String(data.body || ''),
+                createdAt: Number(data.createdAt || Date.now()),
+                replyTo: (data.replyTo as ChatMessage['replyTo']) || null,
+                reactions: {},
+              },
+            ];
+          });
+          setPartnerTyping(false);
+          sendRaw({ type: 'chat:read', messageId: id });
+          if (soundRef.current) playSoftTone('message');
+          break;
+        }
+
+        case 'chat:ack': {
+          const clientId = String(data.clientId || '');
+          const id = String(data.id || '');
+          const status = data.status === 'delivered' ? 'delivered' : 'sent';
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.clientId === clientId ? { ...m, id: id || m.id, status, createdAt: Number(data.createdAt || m.createdAt) } : m
+            )
+          );
+          break;
+        }
+
+        case 'chat:read': {
+          const messageId = String(data.messageId || '');
+          setMessages((prev) =>
+            prev.map((m) => (m.id === messageId && m.sender === 'self' ? { ...m, status: 'read' } : m))
+          );
+          break;
+        }
+
+        case 'chat:typing': {
+          setPartnerTyping(Boolean(data.isTyping));
+          break;
+        }
+
+        case 'chat:react': {
+          const messageId = String(data.messageId || '');
+          const emoji = String(data.emoji || '');
+          if (!messageId || !emoji) break;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== messageId) return m;
+              const current: ('self' | 'stranger')[] = m.reactions[emoji] || [];
+              const next: ('self' | 'stranger')[] = current.includes('stranger')
+                ? current.filter((r) => r !== 'stranger')
+                : [...current, 'stranger'];
+              const updated = { ...m.reactions };
+              if (next.length === 0) delete updated[emoji];
+              else updated[emoji] = next;
+              return { ...m, reactions: updated };
+            })
+          );
+          break;
+        }
+
+        case 'chat:blocked_message': {
+          const clientId = String(data.clientId || '');
+          const reason = String(data.reason || 'Message blocked by safety filter.');
+          setMessages((prev) =>
+            prev.map((m) => (m.clientId === clientId ? { ...m, status: 'blocked' } : m))
+          );
+          appendSystemMessage(reason);
+          break;
+        }
+
+        case 'chat:limit_reached': {
+          const clientId = String(data.clientId || '');
+          const reason = String(data.reason || 'Daily free message limit reached.');
+          setMessages((prev) => prev.filter((m) => m.clientId !== clientId));
+          if (data.subscription) {
+            setSubscription(data.subscription as PublicSubscriptionStatus);
+          }
+          setLimitPromptTick((v) => v + 1);
+          appendSystemMessage(reason);
+          break;
+        }
+
+        case 'chat:partner_left': {
+          setPhase('partner_left');
+          setPartnerTyping(false);
+          setPartnerReconnecting(false);
+          appendSystemMessage(String(data.reason || 'Stranger left the conversation.'));
+          if (soundRef.current) playSoftTone('leave');
+          break;
+        }
+
+        case 'chat:ended': {
+          setPhase((prev) => (prev === 'searching' || prev === 'partner_left' ? prev : 'ended'));
+          setPartnerTyping(false);
+          setPartnerReconnecting(false);
+          break;
+        }
+
+        case 'chat:blocked_confirm': {
+          setStatusNotice(String(data.message || 'Stranger blocked for this session.'));
+          setPhase('ended');
+          appendSystemMessage(String(data.message || 'Stranger blocked for this session.'));
+          break;
+        }
+
+        case 'chat:reported_confirm': {
+          setStatusNotice(String(data.message || 'Report submitted.'));
+          setPhase('ended');
+          appendSystemMessage(String(data.message || 'Report submitted for safety review.'));
+          break;
+        }
+
+        case 'session:banned': {
+          setBan((data.ban as ActiveBanInfo) || null);
+          setPhase('banned');
+          setPartner(null);
+          break;
+        }
+
+        case 'session:terminated': {
+          setPhase('ended');
+          setStatusNotice(String(data.reason || 'Session ended by moderation.'));
+          appendSystemMessage(String(data.reason || 'Session ended by moderation.'));
+          break;
+        }
+
+        case 'error': {
+          setStatusNotice(String(data.message || 'Something went wrong.'));
+          break;
+        }
+
+        default:
+          break;
+      }
+    };
+
+    ws.onclose = () => {
+      setWsConnected(false);
+      wsRef.current = null;
+      const attempt = Math.min(reconnectAttemptRef.current + 1, 6);
+      reconnectAttemptRef.current = attempt;
+      const delay = Math.min(1000 * 2 ** (attempt - 1), 12000);
+      reconnectTimerRef.current = window.setTimeout(() => {
+        connectWs();
+      }, delay);
+    };
+  }, [appendSystemMessage, sendRaw]);
+
+  useEffect(() => {
+    let active = true;
+    visitorKeyRef.current = getOrCreateTransientKey(localStorage, 'zavora_visitor_key');
+    deviceKeyRef.current = getOrCreateTransientKey(localStorage, 'zavora_device_key');
+    sessionIdRef.current = getOrCreateTransientKey(localStorage, 'zavora_session_id');
+    const alreadyCounted = sessionStorage.getItem('zavora_visit_recorded') === '1';
+
+    // Connect WebSocket immediately in parallel with bootstrap so online count updates instantaneously
+    connectWs();
+
+    fetch('/api/public/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        sessionId: sessionIdRef.current,
+        visitorKey: visitorKeyRef.current,
+        deviceKey: deviceKeyRef.current,
+        recordVisit: !alreadyCounted,
+      }),
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (!active) return;
+        sessionStorage.setItem('zavora_visit_recorded', '1');
+        if (typeof data.sessionId === 'string') {
+          sessionIdRef.current = data.sessionId;
+          try {
+            localStorage.setItem('zavora_session_id', data.sessionId);
+          } catch {
+            // ignore
+          }
+        }
+        setBootstrap(data as PublicBootstrap);
+        setOnlineCount((prev) => Math.max(Number(data.onlineCount || 0), prev));
+        setStrangersOnlineCount(Number(data.strangersOnlineCount ?? 0));
+        setActiveConversations(Number(data.activeConversations || 0));
+        setWaitingCount(Number(data.waitingCount || 0));
+        setNotices(Array.isArray(data.notices) ? data.notices : []);
+        if (data.subscription) {
+          setSubscription(data.subscription as PublicSubscriptionStatus);
+        }
+        if (data.ban) {
+          setBan(data.ban as ActiveBanInfo);
+          setPhase('banned');
+        }
+        setLoading(false);
+      })
+      .catch(() => {
+        if (!active) return;
+        setLoading(false);
+      });
+
+    return () => {
+      active = false;
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (wsRef.current) {
+        wsRef.current.close(1000, 'Component unmount');
+        wsRef.current = null;
+      }
+    };
+  }, [connectWs]);
+
+  const startMatching = useCallback(
+    (overridePrefs?: MatchPreferences) => {
+      const targetPrefs = overridePrefs || preferences;
+      setMessages([]);
+      setStatusNotice('');
+      setPhase('searching');
+      const ok = sendRaw({ type: 'queue:join', preferences: targetPrefs });
+      if (!ok) {
+        setStatusNotice('Connecting to real-time server. Please wait a moment...');
+        connectWs();
+      }
+    },
+    [connectWs, preferences, sendRaw]
+  );
+
+  const cancelSearch = useCallback(() => {
+    sendRaw({ type: 'queue:cancel' });
+    setPhase('idle');
+  }, [sendRaw]);
+
+  const nextStranger = useCallback(() => {
+    setMessages([]);
+    setPartner(null);
+    setPartnerTyping(false);
+    setPartnerReconnecting(false);
+    setStatusNotice('');
+    setPhase('searching');
+    sendRaw({ type: 'chat:next', preferences });
+  }, [preferences, sendRaw]);
+
+  const endChat = useCallback(() => {
+    sendRaw({ type: 'chat:leave' });
+    setPhase('ended');
+    setPartnerTyping(false);
+    setPartnerReconnecting(false);
+  }, [sendRaw]);
+
+  const sendMessage = useCallback(
+    (body: string, replyTo?: { id: string; snippet: string; sender: 'self' | 'stranger' } | null) => {
+      const trimmed = body.trim();
+      if (!trimmed) return;
+      const clientId = `cl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: clientId,
+          clientId,
+          sender: 'self',
+          body: trimmed,
+          createdAt: Date.now(),
+          status: 'sending',
+          replyTo: replyTo || null,
+          reactions: {},
+        },
+      ]);
+      sendRaw({
+        type: 'chat:message',
+        clientId,
+        body: trimmed,
+        replyToId: replyTo?.id || null,
+      });
+    },
+    [sendRaw]
+  );
+
+  const sendTyping = useCallback(
+    (isTyping: boolean) => {
+      sendRaw({ type: 'chat:typing', isTyping });
+    },
+    [sendRaw]
+  );
+
+  const toggleReaction = useCallback(
+    (messageId: string, emoji: string) => {
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== messageId) return m;
+          const current: ('self' | 'stranger')[] = m.reactions[emoji] || [];
+          const next: ('self' | 'stranger')[] = current.includes('self')
+            ? current.filter((r) => r !== 'self')
+            : [...current, 'self'];
+          const updated = { ...m.reactions };
+          if (next.length === 0) delete updated[emoji];
+          else updated[emoji] = next;
+          return { ...m, reactions: updated };
+        })
+      );
+      sendRaw({ type: 'chat:react', messageId, emoji });
+    },
+    [sendRaw]
+  );
+
+  const clearConversationView = useCallback(() => {
+    setMessages([]);
+    appendSystemMessage('Conversation cleared from your screen. You are still connected.');
+  }, [appendSystemMessage]);
+
+  const blockStranger = useCallback(() => {
+    sendRaw({ type: 'chat:block' });
+  }, [sendRaw]);
+
+  const reportStranger = useCallback(
+    (reason: string, details: string) => {
+      sendRaw({ type: 'chat:report', reason, details });
+    },
+    [sendRaw]
+  );
+
+  const submitSubscription = useCallback(
+    async (payload: { planId: string; senderNumber: string; transactionId: string }) => {
+      try {
+        const res = await fetch('/api/public/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            ...payload,
+            sessionId: sessionIdRef.current,
+            deviceKey: deviceKeyRef.current,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Subscription failed.' };
+        }
+        if (data.subscription) {
+          setSubscription(data.subscription as PublicSubscriptionStatus);
+        }
+        return { ok: true, message: data.message };
+      } catch {
+        return { ok: false, error: 'Network error. Please try again.' };
+      }
+    },
+    []
+  );
+
+  return {
+    bootstrap,
+    loading,
+    wsConnected,
+    onlineCount,
+    strangersOnlineCount,
+    activeConversations,
+    waitingCount,
+    notices,
+    ban,
+    subscription,
+    limitPromptTick,
+    submitSubscription,
+    phase,
+    setPhase,
+    partner,
+    partnerTyping,
+    partnerReconnecting,
+    messages,
+    statusNotice,
+    setStatusNotice,
+    waitingSeconds,
+    preferences,
+    setPreferences,
+    startMatching,
+    cancelSearch,
+    nextStranger,
+    endChat,
+    sendMessage,
+    sendTyping,
+    toggleReaction,
+    clearConversationView,
+    blockStranger,
+    reportStranger,
+  };
+}

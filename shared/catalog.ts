@@ -1,0 +1,73 @@
+export interface InterestOption {
+  id: string;
+  label: string;
+  emoji: string;
+}
+
+export const INTEREST_OPTIONS: InterestOption[] = [
+  { id: 'cricket', label: 'Cricket', emoji: '🏏' },
+  { id: 'football', label: 'Football', emoji: '⚽' },
+  { id: 'anime', label: 'Anime', emoji: '🍥' },
+  { id: 'kdrama', label: 'K-Drama', emoji: '🫰' },
+  { id: 'movies', label: 'Movies and series', emoji: '🎬' },
+  { id: 'music', label: 'Bangla bands and music', emoji: '🎸' },
+  { id: 'memes', label: 'Memes', emoji: '😂' },
+  { id: 'gaming', label: 'Gaming', emoji: '🎮' },
+  { id: 'coding', label: 'Coding and tech', emoji: '💻' },
+  { id: 'freelancing', label: 'Freelancing', emoji: '💼' },
+  { id: 'adda', label: 'Adda and late-night chat', emoji: '🌙' },
+  { id: 'coffee', label: 'Coffee and street food', emoji: '☕' },
+  { id: 'cha', label: 'Cha lovers', emoji: '🍵' },
+  { id: 'traveling', label: 'Traveling', emoji: '✈️' },
+  { id: 'photography', label: 'Photography', emoji: '📷' },
+  { id: 'fitness', label: 'Gym and fitness', emoji: '💪' },
+  { id: 'books', label: 'Books and literature', emoji: '📚' },
+  { id: 'art', label: 'Art and sketching', emoji: '🎨' },
+  { id: 'debate', label: 'Debate', emoji: '🗣️' },
+  { id: 'business', label: 'Business', emoji: '📈' },
+  { id: 'mental-health', label: 'Mental health and ranting', emoji: '💚' },
+];
+
+export const INTEREST_LABEL_MAP = new Map(INTEREST_OPTIONS.map((i) => [i.id, i]));
+
+export const UNIVERSITY_LIST: string[] = [
+  'University of Dhaka (DU)',
+  'Bangladesh University of Engineering and Technology (BUET)',
+  'North South University (NSU)',
+  'BRAC University (BRACU)',
+  'Independent University, Bangladesh (IUB)',
+  'American International University-Bangladesh (AIUB)',
+  'East West University (EWU)',
+  'Jahangirnagar University (JU)',
+  'Rajshahi University (RU)',
+  'University of Chittagong (CU)',
+  'Shahjalal University of Science and Technology (SUST)',
+  'Khulna University (KU)',
+  'Jagannath University (JnU)',
+  'Khulna University of Engineering & Technology (KUET)',
+  'Rajshahi University of Engineering & Technology (RUET)',
+  'Chittagong University of Engineering & Technology (CUET)',
+  'Military Institute of Science and Technology (MIST)',
+  'Islamic University of Technology (IUT)',
+  'Ahsanullah University of Science and Technology (AUST)',
+  'United International University (UIU)',
+  'Daffodil International University (DIU)',
+  'University of Asia Pacific (UAP)',
+  'Bangladesh University of Professionals (BUP)',
+  'Bangladesh Agricultural University (BAU)',
+  'Dhaka Medical College (DMC)',
+  'University of Liberal Arts Bangladesh (ULAB)',
+  'Stamford University Bangladesh',
+  'Green University of Bangladesh',
+  'Comilla University (CoU)',
+  'Noakhali Science and Technology University (NSTU)',
+  'National University, Bangladesh',
+  'Southeast University (SEU)',
+  'Eastern University',
+  'Presidency University',
+  'International Islamic University Chittagong (IIUC)',
+  'Metropolitan University, Sylhet',
+  'Leading University, Sylhet',
+  'Premier University, Chittagong',
+  'Other University (International)',
+];

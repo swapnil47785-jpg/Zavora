@@ -1,0 +1,290 @@
+export type MatchScope = 'global' | 'region';
+export type ChatLanguage = 'any' | 'en' | 'bn' | 'banglish';
+export type GenderSelf = 'unspecified' | 'male' | 'female';
+export type GenderTarget = 'any' | 'male' | 'female';
+export type ThemeMode = 'light' | 'dark';
+
+export interface SiteConfig {
+  siteEnabled: boolean;
+  chatEnabled: boolean;
+  matchmakingEnabled: boolean;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  siteName: string;
+  logoPreset: 'aperture' | 'bridge' | 'monogram' | 'custom';
+  logoUrl: string;
+  defaultTheme: ThemeMode;
+  accentColor: string;
+  accentColorDark: string;
+  heroHeadline: string;
+  heroSubheadline: string;
+  announcementBanner: string;
+  officialWarning: string;
+  allowRegionMatching: boolean;
+  allowGenderFilter: boolean;
+  defaultRegionCode: string;
+  defaultRegionName: string;
+  maxMessageLength: number;
+  rateLimitPerMinute: number;
+  sessionTtlMinutes: number;
+  requireAgeConfirm: boolean;
+  autoFilterLinks: boolean;
+  autoFilterPhones: boolean;
+  autoFilterEmails: boolean;
+  autoFilterHandles: boolean;
+  bannedWords: string[];
+  reportRetentionDays: number;
+  autoBanEnabled: boolean;
+  autoBanPermanent: boolean;
+  autoBanWarningThreshold: number;
+  subscriptionEnabled: boolean;
+  dailyFreeMessageLimit: number;
+  subscriptionAutoUnlock: boolean;
+  bkashNumber: string;
+  bkashInstructions: string;
+  subscriptionPlans: SubscriptionPlan[];
+}
+
+export interface SubscriptionPlan {
+  id: string;
+  label: string;
+  days: number;
+  priceBdt: number;
+}
+
+export interface PublicSubscriptionStatus {
+  active: boolean;
+  planLabel: string | null;
+  expiresAt: string | null;
+  messagesUsedToday: number;
+  dailyLimit: number;
+  resetAt: string;
+  pendingPayment: boolean;
+}
+
+export interface NoticeItem {
+  id: string;
+  title: string;
+  body: string;
+  noticeType: 'banner' | 'popup' | 'center';
+  audience: 'all' | 'active_chat';
+  severity: 'info' | 'warning' | 'urgent';
+  published: boolean;
+  startsAt: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicBootstrap {
+  config: Pick<
+    SiteConfig,
+    | 'siteEnabled'
+    | 'chatEnabled'
+    | 'matchmakingEnabled'
+    | 'maintenanceMode'
+    | 'maintenanceMessage'
+    | 'siteName'
+    | 'logoPreset'
+    | 'logoUrl'
+    | 'defaultTheme'
+    | 'accentColor'
+    | 'accentColorDark'
+    | 'heroHeadline'
+    | 'heroSubheadline'
+    | 'announcementBanner'
+    | 'officialWarning'
+    | 'allowRegionMatching'
+    | 'allowGenderFilter'
+    | 'defaultRegionCode'
+    | 'defaultRegionName'
+    | 'maxMessageLength'
+    | 'requireAgeConfirm'
+    | 'reportRetentionDays'
+    | 'subscriptionEnabled'
+    | 'dailyFreeMessageLimit'
+    | 'subscriptionAutoUnlock'
+    | 'bkashNumber'
+    | 'bkashInstructions'
+    | 'subscriptionPlans'
+  >;
+  visitorCountryCode: string;
+  visitorCountryName: string;
+  onlineCount: number;
+  strangersOnlineCount: number;
+  activeConversations: number;
+  waitingCount: number;
+  notices: NoticeItem[];
+  ban: ActiveBanInfo | null;
+  subscription: PublicSubscriptionStatus;
+}
+
+export interface ActiveBanInfo {
+  banId: string;
+  reason: string;
+  banType: 'temporary' | 'permanent';
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface MatchPreferences {
+  scope: MatchScope;
+  language: ChatLanguage;
+  selfGender: GenderSelf;
+  targetGender: GenderTarget;
+  fallbackToAny: boolean;
+  ageConfirmed: boolean;
+  interests: string[];
+  university: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  clientId?: string;
+  sender: 'self' | 'stranger' | 'system';
+  body: string;
+  createdAt: number;
+  status?: 'sending' | 'sent' | 'delivered' | 'read' | 'blocked';
+  replyTo?: { id: string; snippet: string; sender: 'self' | 'stranger' } | null;
+  reactions: Record<string, ('self' | 'stranger')[]>;
+}
+
+export type ChatPhase =
+  | 'idle'
+  | 'searching'
+  | 'connected'
+  | 'partner_left'
+  | 'ended'
+  | 'reconnecting'
+  | 'banned';
+
+export interface PartnerMeta {
+  countryCode: string;
+  countryName: string;
+  showCountry: boolean;
+  language: ChatLanguage;
+  sharedInterests: string[];
+  sharedUniversity: string | null;
+}
+
+export interface AdminStatsSummary {
+  range: '24h' | '7d' | '30d' | 'all';
+  totalUniqueVisitors: number;
+  totalVisits: number;
+  currentlyOnline: number;
+  activeSessions: number;
+  dailyVisitors: number;
+  weeklyVisitors: number;
+  monthlyVisitors: number;
+  totalConnections: number;
+  completedConversations: number;
+  activeConversations: number;
+  messagesSent: number;
+  messagesReceived: number;
+  avgDurationSeconds: number;
+  avgMessagesPerConversation: number;
+  skippedConversations: number;
+  disconnectedConversations: number;
+  reportedConversations: number;
+  hourlyActivity: { hour: string; visits: number; conversations: number; messages: number }[];
+  dailySeries: { date: string; visitors: number; conversations: number; messages: number }[];
+  countryStats: { code: string; name: string; visits: number }[];
+}
+
+export interface AdminSessionRecord {
+  id: string;
+  shortId: string;
+  online: boolean;
+  inChat: boolean;
+  inQueue: boolean;
+  countryCode: string;
+  countryName: string;
+  firstVisit: string;
+  lastActive: string;
+  conversationCount: number;
+  messageCount: number;
+  reportCount: number;
+  warningCount: number;
+  moderationStatus: 'clear' | 'warned' | 'banned_temp' | 'banned_perm';
+}
+
+export interface AdminReportRecord {
+  id: string;
+  conversationId: string;
+  reporterSessionShort: string;
+  reportedSessionId: string;
+  reportedSessionShort: string;
+  reason: string;
+  details: string;
+  status: 'open' | 'reviewing' | 'resolved' | 'dismissed';
+  messageCount: number;
+  createdAt: string;
+  resolvedAt: string | null;
+  resolutionNote: string | null;
+}
+
+export interface AdminAppealRecord {
+  id: string;
+  banId: string;
+  reason: string;
+  contactNote: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: string;
+  reviewedAt: string | null;
+  reviewNote: string | null;
+}
+
+export interface AdminSupportTicket {
+  id: string;
+  category: string;
+  subject: string;
+  message: string;
+  replyRef: string;
+  status: 'open' | 'resolved';
+  createdAt: string;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  adminUsername: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  metadata: string;
+  createdAt: string;
+}
+
+export interface AdminFlaggedUser {
+  id: string;
+  sessionId: string;
+  sessionShort: string;
+  deviceShort: string;
+  deviceHash: string;
+  ipHash: string;
+  visitorHash: string;
+  countryName: string;
+  violationCount: number;
+  lastRule: string;
+  lastReason: string;
+  lastExcerpt: string;
+  status: 'flagged' | 'banned' | 'cleared';
+  banId: string | null;
+  firstFlaggedAt: string;
+  lastFlaggedAt: string;
+}
+
+export interface AdminSubscriptionPayment {
+  id: string;
+  deviceHash: string;
+  deviceShort: string;
+  sessionShort: string;
+  planId: string;
+  planLabel: string;
+  days: number;
+  priceBdt: number;
+  senderNumber: string;
+  transactionId: string;
+  status: 'active' | 'pending' | 'expired' | 'revoked' | 'rejected';
+  createdAt: string;
+  expiresAt: string | null;
+}

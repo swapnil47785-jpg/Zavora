@@ -1,0 +1,469 @@
+import { useCallback, useEffect, useState } from 'react';
+import { ChevronLeft, ShieldBan, X } from 'lucide-react';
+import { useZavoraSocket } from './lib/useZavoraSocket.js';
+import {
+  applyPaletteToDocument,
+  loadCachedPalette,
+  normalizeHex,
+  saveCachedPalette,
+  type ThemePalette,
+} from './lib/theme.js';
+import { BrandMark } from './components/BrandMark.js';
+import { HomeView } from './components/HomeView.js';
+import { BeforeStartView } from './components/BeforeStartView.js';
+import { ChatView } from './components/ChatView.js';
+import { PublicPages } from './components/PublicPages.js';
+import { AdminApp } from './components/AdminApp.js';
+
+const PRIVATE_ADMIN_PATH = '/zavora-ops';
+
+function isManualThemeSet(): boolean {
+  try {
+    return localStorage.getItem('zavora_theme_manual') === '1';
+  } catch {
+    return false;
+  }
+}
+
+export default function App() {
+  const [route, setRoute] = useState(() => window.location.pathname + window.location.search);
+  const [palette, setPalette] = useState<ThemePalette>(() => loadCachedPalette());
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = localStorage.getItem('zavora_theme');
+      if (isManualThemeSet() && (saved === 'dark' || saved === 'light')) return saved;
+      const cached = loadCachedPalette();
+      if (cached.defaultTheme === 'dark' || cached.defaultTheme === 'light') return cached.defaultTheme;
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      // ignore
+    }
+    return 'light';
+  });
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('zavora_sound') !== 'off';
+    } catch {
+      return true;
+    }
+  });
+  const [dismissedPopupIds, setDismissedPopupIds] = useState<string[]>([]);
+
+  const isAdminRoute = route.split('?')[0] === PRIVATE_ADMIN_PATH;
+
+  useEffect(() => {
+    const onPop = () => setRoute(window.location.pathname + window.location.search);
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  // Always keep root document dark class and full accent palette variables in sync
+  useEffect(() => {
+    applyPaletteToDocument(palette, theme);
+  }, [palette, theme]);
+
+  const syncPalette = useCallback((next: Partial<ThemePalette>, persist = true) => {
+    setPalette((prev) => {
+      const merged: ThemePalette = {
+        defaultTheme: next.defaultTheme === 'dark' || next.defaultTheme === 'light' ? next.defaultTheme : prev.defaultTheme,
+        accentColor: normalizeHex(next.accentColor, prev.accentColor),
+        accentColorDark: normalizeHex(next.accentColorDark, prev.accentColorDark),
+      };
+      if (persist) saveCachedPalette(merged);
+      return merged;
+    });
+    if (!isManualThemeSet() && (next.defaultTheme === 'dark' || next.defaultTheme === 'light')) {
+      setTheme(next.defaultTheme);
+    }
+  }, []);
+
+  // Ensure /zavora-ops also loads saved DB colors even on a fresh browser or after restart
+  useEffect(() => {
+    if (!isAdminRoute) return;
+    let active = true;
+    fetch('/api/public/theme')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        syncPalette(data, true);
+      })
+      .catch(() => {
+        // ignore network error; cached palette remains active
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAdminRoute, syncPalette]);
+
+  const navigate = (next: string) => {
+    if (next === route) return;
+    window.history.pushState({}, '', next);
+    setRoute(next);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const toggleTheme = () => {
+    setTheme((prev) => {
+      const next = prev === 'dark' ? 'light' : 'dark';
+      try {
+        localStorage.setItem('zavora_theme', next);
+        localStorage.setItem('zavora_theme_manual', '1');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const toggleSound = () => {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('zavora_sound', next ? 'on' : 'off');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  if (isAdminRoute) {
+    return (
+      <AdminApp
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onBackToSite={() => navigate('/')}
+        onPaletteChange={(next, persist = true) => {
+          syncPalette(next, persist);
+          if (!persist && (next.defaultTheme === 'dark' || next.defaultTheme === 'light')) {
+            applyPaletteToDocument(
+              {
+                defaultTheme: next.defaultTheme,
+                accentColor: normalizeHex(next.accentColor, palette.accentColor),
+                accentColorDark: normalizeHex(next.accentColorDark, palette.accentColorDark),
+              },
+              theme
+            );
+          }
+        }}
+      />
+    );
+  }
+
+  return (
+    <PublicAppShell
+      route={route}
+      navigate={navigate}
+      theme={theme}
+      syncPalette={syncPalette}
+      toggleTheme={toggleTheme}
+      soundEnabled={soundEnabled}
+      toggleSound={toggleSound}
+      dismissedPopupIds={dismissedPopupIds}
+      setDismissedPopupIds={setDismissedPopupIds}
+    />
+  );
+}
+
+interface PublicAppShellProps {
+  route: string;
+  navigate: (next: string) => void;
+  theme: 'light' | 'dark';
+  syncPalette: (next: Partial<ThemePalette>, persist?: boolean) => void;
+  toggleTheme: () => void;
+  soundEnabled: boolean;
+  toggleSound: () => void;
+  dismissedPopupIds: string[];
+  setDismissedPopupIds: React.Dispatch<React.SetStateAction<string[]>>;
+}
+
+function PublicAppShell({
+  route,
+  navigate,
+  theme,
+  syncPalette,
+  toggleTheme,
+  soundEnabled,
+  toggleSound,
+  dismissedPopupIds,
+  setDismissedPopupIds,
+}: PublicAppShellProps) {
+  const socket = useZavoraSocket(soundEnabled);
+  const config = socket.bootstrap?.config;
+
+  useEffect(() => {
+    if (!config) return;
+    syncPalette(
+      {
+        defaultTheme: config.defaultTheme,
+        accentColor: config.accentColor,
+        accentColorDark: config.accentColorDark,
+      },
+      true
+    );
+    document.title = `${config.siteName} — Talk to one random stranger`;
+  }, [config?.accentColor, config?.accentColorDark, config?.defaultTheme, config?.siteName, syncPalette]);
+
+  if (socket.loading || !config) {
+    return (
+      <div className="min-h-[100dvh] zavora-dot-bg flex items-center justify-center">
+        <div className="flex flex-col items-center gap-3">
+          <BrandMark size={38} />
+          <p className="text-sm text-[#53646B] dark:text-[#8B9FA9]">Connecting...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Maintenance / Website Disabled Mode
+  if (config.maintenanceMode || !config.siteEnabled) {
+    return (
+      <div className="min-h-[100dvh] zavora-dot-bg flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-3xl p-8 text-center shadow-sm">
+          <div className="flex justify-center mb-4">
+            <BrandMark preset={config.logoPreset} logoUrl={config.logoUrl} size={40} />
+          </div>
+          <h1 className="font-display text-2xl font-semibold text-[#0D1B21] dark:text-[#EDF3F5]">
+            {config.siteName} is temporarily unavailable
+          </h1>
+          <p className="mt-3 text-sm leading-relaxed text-[#53646B] dark:text-[#8B9FA9]">
+            {config.maintenanceMessage}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const pathOnly = route.split('?')[0];
+  const isAppealRoute = pathOnly === '/rules' && route.includes('appeal=');
+
+  // Full-website device ban lockout
+  if (socket.ban && !isAppealRoute) {
+    const isPerm = socket.ban.banType === 'permanent';
+    return (
+      <div className="min-h-[100dvh] zavora-dot-bg flex items-center justify-center p-5">
+        <div className="max-w-md w-full bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-3xl p-7 sm:p-8 text-center shadow-sm">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-[#FEF2F2] dark:bg-[#2C1618] border border-[#F5C2C0] dark:border-[#5D292C] flex items-center justify-center mb-4">
+            <ShieldBan className="w-6 h-6 text-[#C4322B] dark:text-[#F0716A]" />
+          </div>
+          <h1 className="font-display text-2xl font-semibold text-[#0D1B21] dark:text-[#EDF3F5]">
+            Access restricted
+          </h1>
+          <p className="mt-2.5 text-sm leading-relaxed text-[#53646B] dark:text-[#8B9FA9]">
+            {isPerm
+              ? `This device has been permanently banned from ${config.siteName} for violating community safety rules.`
+              : `This device is temporarily restricted from ${config.siteName} until ${socket.ban.expiresAt ? new Date(socket.ban.expiresAt).toLocaleString() : 'review completes'}.`}
+          </p>
+          <div className="mt-5 p-4 rounded-2xl bg-[#F3F6F6] dark:bg-[#0D1419] border border-[#DEE5E7] dark:border-[#22303B] text-left space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#53646B] dark:text-[#8B9FA9]">Ban ID</span>
+              <span className="font-mono-data font-medium text-[#0D1B21] dark:text-[#EDF3F5]">
+                {socket.ban.banId}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#53646B] dark:text-[#8B9FA9]">Type</span>
+              <span className="font-medium text-[#C4322B] dark:text-[#F0716A]">
+                {isPerm ? 'Permanent device ban' : 'Temporary restriction'}
+              </span>
+            </div>
+            <div className="pt-1 border-t border-[#DEE5E7] dark:border-[#22303B]">
+              <p className="text-[#53646B] dark:text-[#8B9FA9]">Reason</p>
+              <p className="mt-0.5 text-[#0D1B21] dark:text-[#EDF3F5] leading-relaxed">
+                {socket.ban.reason}
+              </p>
+            </div>
+          </div>
+          <div className="mt-6 flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={() => navigate(`/rules?appeal=${encodeURIComponent(socket.ban!.banId)}`)}
+              className="h-10 px-5 rounded-full bg-[var(--zavora-accent)] hover:bg-[var(--zavora-accent-hover)] text-white text-sm font-medium transition-colors"
+            >
+              Submit ban appeal
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const popupNotice = socket.notices.find(
+    (n) => n.noticeType === 'popup' && n.audience === 'all' && !dismissedPopupIds.includes(n.id)
+  );
+
+  // Full-screen Home Card
+  if (pathOnly === '/') {
+    return (
+      <>
+        <HomeView
+          config={config}
+          onlineCount={socket.onlineCount}
+          notices={socket.notices}
+          preferences={socket.preferences}
+          setPreferences={socket.setPreferences}
+          onGoBeforeStart={() => navigate('/start')}
+          onNavigate={navigate}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          adminPath={PRIVATE_ADMIN_PATH}
+          subscription={socket.subscription}
+          onSubscribe={socket.submitSubscription}
+        />
+        {popupNotice && (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <div className="max-w-md w-full bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-3xl p-6 shadow-xl">
+              <div className="flex items-start justify-between gap-4">
+                <h3 className="font-display text-lg font-semibold text-[#0D1B21] dark:text-[#EDF3F5]">
+                  {popupNotice.title}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setDismissedPopupIds((prev) => [...prev, popupNotice.id])}
+                  aria-label="Dismiss announcement"
+                >
+                  <X className="w-4 h-4 text-[#53646B]" />
+                </button>
+              </div>
+              <p className="mt-2.5 text-sm leading-relaxed text-[#53646B] dark:text-[#8B9FA9]">
+                {popupNotice.body}
+              </p>
+              <div className="mt-5 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setDismissedPopupIds((prev) => [...prev, popupNotice.id])}
+                  className="h-9 px-5 rounded-full bg-[var(--zavora-accent)] text-white text-xs font-semibold"
+                >
+                  Got it
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  // Before You Start Rules & Preferences Screen
+  if (pathOnly === '/start') {
+    return (
+      <BeforeStartView
+        config={config}
+        preferences={socket.preferences}
+        setPreferences={socket.setPreferences}
+        onBack={() => navigate('/')}
+        onStartChat={(prefs) => {
+          socket.startMatching(prefs);
+          navigate('/chat');
+        }}
+        onNavigate={navigate}
+      />
+    );
+  }
+
+  // Full-Viewport Chat Screen
+  if (pathOnly === '/chat') {
+    return (
+      <ChatView
+        config={config}
+        wsConnected={socket.wsConnected}
+        onlineCount={socket.onlineCount}
+        waitingCount={socket.waitingCount}
+        phase={socket.phase}
+        partner={socket.partner}
+        partnerTyping={socket.partnerTyping}
+        partnerReconnecting={socket.partnerReconnecting}
+        messages={socket.messages}
+        statusNotice={socket.statusNotice}
+        waitingSeconds={socket.waitingSeconds}
+        ban={socket.ban}
+        preferences={socket.preferences}
+        notices={socket.notices}
+        soundEnabled={soundEnabled}
+        onToggleSound={toggleSound}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onStartMatching={() => socket.startMatching()}
+        onCancelSearch={socket.cancelSearch}
+        onNextStranger={socket.nextStranger}
+        onEndChat={socket.endChat}
+        onSendMessage={socket.sendMessage}
+        onSendTyping={socket.sendTyping}
+        onToggleReaction={socket.toggleReaction}
+        onClearView={socket.clearConversationView}
+        onBlockStranger={socket.blockStranger}
+        onReportStranger={socket.reportStranger}
+        onNavigate={navigate}
+        subscription={socket.subscription}
+        limitPromptTick={socket.limitPromptTick}
+        onSubscribe={socket.submitSubscription}
+      />
+    );
+  }
+
+  // Secondary Info Pages (/about, /help, /feedback, /notices, /updates, /rules, /terms, /privacy)
+  return (
+    <div className="min-h-[100dvh] zavora-dot-bg flex flex-col">
+      <header className="sticky top-0 z-30 h-14 px-4 bg-[#F3F6F6]/90 dark:bg-[#0A0F13]/90 backdrop-blur-sm border-b border-[#DEE5E7] dark:border-[#22303B]">
+        <div className="max-w-4xl mx-auto h-full flex items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="flex items-center gap-2 text-sm font-medium text-[#0D1B21] dark:text-[#EDF3F5] whitespace-nowrap"
+          >
+            <ChevronLeft className="w-4 h-4" />
+            <BrandMark preset={config.logoPreset} logoUrl={config.logoUrl} size={22} />
+            <span className="font-display font-semibold">{config.siteName}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate('/start')}
+            className="h-9 px-4 rounded-full bg-[var(--zavora-accent)] hover:bg-[var(--zavora-accent-hover)] text-white text-xs font-semibold whitespace-nowrap"
+          >
+            Start chatting
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1">
+        <div className="max-w-4xl mx-auto px-3 sm:px-6 py-6">
+          <div className="bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-3xl shadow-sm overflow-hidden">
+            <PublicPages
+              route={route}
+              config={config}
+              notices={socket.notices}
+              onNavigate={navigate}
+            />
+          </div>
+        </div>
+      </main>
+
+      <footer className="py-6 px-4 text-center">
+        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 text-xs text-[#53646B] dark:text-[#8B9FA9]">
+          <button type="button" onClick={() => navigate('/about')} className="hover:underline">About</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" onClick={() => navigate('/help')} className="hover:underline">Help</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" onClick={() => navigate('/feedback')} className="hover:underline">Feedback</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" onClick={() => navigate('/notices')} className="hover:underline">Updates</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" onClick={() => navigate('/rules')} className="hover:underline">Rules</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" onClick={() => navigate('/terms')} className="hover:underline">Terms</button>
+          <span aria-hidden="true">·</span>
+          <button type="button" onClick={() => navigate('/privacy')} className="hover:underline">Privacy</button>
+          <span aria-hidden="true">·</span>
+          <button
+            type="button"
+            onClick={() => navigate(PRIVATE_ADMIN_PATH)}
+            className="cursor-default text-[#53646B] dark:text-[#8B9FA9] focus:outline-none"
+          >
+            18+
+          </button>
+        </div>
+      </footer>
+    </div>
+  );
+}

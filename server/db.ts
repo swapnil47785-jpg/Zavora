@@ -1,0 +1,1778 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
+import type {
+  ActiveBanInfo,
+  AdminAppealRecord,
+  AdminAuditLog,
+  AdminReportRecord,
+  AdminSessionRecord,
+  AdminStatsSummary,
+  AdminSubscriptionPayment,
+  AdminSupportTicket,
+  NoticeItem,
+  PublicSubscriptionStatus,
+  SiteConfig,
+  SubscriptionPlan,
+} from '../shared/types.js';
+import { shortSessionLabel } from './security.js';
+
+const DEFAULT_CONFIG: SiteConfig = {
+  siteEnabled: true,
+  chatEnabled: true,
+  matchmakingEnabled: true,
+  maintenanceMode: false,
+  maintenanceMessage:
+    'ZAVORA is undergoing brief scheduled maintenance. Conversations will resume shortly.',
+  siteName: 'ZAVORA',
+  logoPreset: 'aperture',
+  logoUrl: '',
+  defaultTheme: 'light',
+  accentColor: '#0E6F78',
+  accentColorDark: '#2FA8B2',
+  heroHeadline: 'Calm, anonymous conversations without an account.',
+  heroSubheadline:
+    'Meet one real stranger at a time in a strictly text-only space. No profiles, no phone numbers, and no permanent chat history.',
+  announcementBanner: '',
+  officialWarning:
+    'ZAVORA operates strictly as a web platform. We do not publish mobile apps on Google Play or the App Store.',
+  allowRegionMatching: true,
+  allowGenderFilter: true,
+  defaultRegionCode: 'BD',
+  defaultRegionName: 'Bangladesh',
+  maxMessageLength: 0,
+  rateLimitPerMinute: 0,
+  sessionTtlMinutes: 120,
+  requireAgeConfirm: true,
+  autoFilterLinks: true,
+  autoFilterPhones: true,
+  autoFilterEmails: true,
+  autoFilterHandles: true,
+  bannedWords: [
+    'cp',
+    'kill yourself',
+    'kys',
+    'doxx',
+    'blackmail',
+    'scam link',
+    'send nudes',
+    'onlyfans',
+    'crypto giveaway',
+  ],
+  reportRetentionDays: 90,
+  autoBanEnabled: true,
+  autoBanPermanent: true,
+  autoBanWarningThreshold: 3,
+  subscriptionEnabled: false,
+  dailyFreeMessageLimit: 20,
+  subscriptionAutoUnlock: true,
+  bkashNumber: '',
+  bkashInstructions:
+    'Send Money (Personal) to the bKash number above, then enter your sender bKash number and Transaction ID (TrxID) below to unlock unlimited messaging.',
+  subscriptionPlans: [
+    { id: 'plan_7d', label: '7 Days Unlimited', days: 7, priceBdt: 50 },
+    { id: 'plan_30d', label: '30 Days Unlimited', days: 30, priceBdt: 150 },
+  ],
+};
+
+export interface DbAdminUser {
+  id: string;
+  username: string;
+  passwordHash: string;
+  totpEnabled: boolean;
+  totpSecret: string | null;
+  recoveryCodesHash: string[];
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+class ZavoraDatabase {
+  public db: DatabaseSync;
+  public dbPath: string;
+
+  constructor() {
+    const configuredPath = process.env.SQLITE_DB_PATH || './data/zavora.sqlite';
+    this.dbPath = path.resolve(configuredPath);
+    const dir = path.dirname(this.dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  private migrate() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS site_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS visitor_sessions (
+        id TEXT PRIMARY KEY,
+        visitor_hash TEXT NOT NULL,
+        ip_hash TEXT NOT NULL,
+        country_code TEXT NOT NULL DEFAULT 'UN',
+        country_name TEXT NOT NULL DEFAULT 'Global',
+        first_visit TEXT NOT NULL,
+        last_active TEXT NOT NULL,
+        is_online INTEGER NOT NULL DEFAULT 0,
+        conversation_count INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        warning_count INTEGER NOT NULL DEFAULT 0,
+        report_count INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_visitor ON visitor_sessions(visitor_hash);
+      CREATE INDEX IF NOT EXISTS idx_sessions_last_active ON visitor_sessions(last_active);
+      CREATE INDEX IF NOT EXISTS idx_sessions_ip ON visitor_sessions(ip_hash);
+
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        session_a TEXT NOT NULL,
+        session_b TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'global',
+        language TEXT NOT NULL DEFAULT 'any',
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        end_reason TEXT,
+        duration_seconds INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        reported INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_conv_started ON conversations(started_at);
+
+      CREATE TABLE IF NOT EXISTS message_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL,
+        sender_session TEXT NOT NULL,
+        recipient_session TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        blocked INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_msgev_created ON message_events(created_at);
+
+      CREATE TABLE IF NOT EXISTS visit_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        visitor_hash TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        country_code TEXT NOT NULL DEFAULT 'UN',
+        country_name TEXT NOT NULL DEFAULT 'Global',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_visit_created ON visit_events(created_at);
+
+      CREATE TABLE IF NOT EXISTS reports (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        reporter_session TEXT NOT NULL,
+        reported_session TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        details TEXT NOT NULL DEFAULT '',
+        snapshot_json TEXT NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        resolved_at TEXT,
+        resolution_note TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
+
+      CREATE TABLE IF NOT EXISTS bans (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        ip_hash TEXT,
+        visitor_hash TEXT,
+        device_hash TEXT,
+        reason TEXT NOT NULL,
+        ban_type TEXT NOT NULL DEFAULT 'temporary',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        expires_at TEXT,
+        created_by TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bans_active ON bans(active);
+
+      CREATE TABLE IF NOT EXISTS flagged_users (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        device_hash TEXT NOT NULL,
+        ip_hash TEXT NOT NULL,
+        visitor_hash TEXT NOT NULL,
+        country_name TEXT NOT NULL DEFAULT 'Global',
+        violation_count INTEGER NOT NULL DEFAULT 1,
+        last_rule TEXT NOT NULL DEFAULT 'banned_word',
+        last_reason TEXT NOT NULL DEFAULT '',
+        last_excerpt TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'flagged',
+        first_flagged_at TEXT NOT NULL,
+        last_flagged_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_flagged_device ON flagged_users(device_hash);
+      CREATE INDEX IF NOT EXISTS idx_flagged_status ON flagged_users(status);
+
+      CREATE TABLE IF NOT EXISTS daily_message_usage (
+        device_hash TEXT NOT NULL,
+        usage_date TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (device_hash, usage_date)
+      );
+
+      CREATE TABLE IF NOT EXISTS device_subscriptions (
+        device_hash TEXT PRIMARY KEY,
+        plan_id TEXT NOT NULL,
+        plan_label TEXT NOT NULL,
+        days INTEGER NOT NULL,
+        price_bdt INTEGER NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        started_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS subscription_payments (
+        id TEXT PRIMARY KEY,
+        device_hash TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        plan_id TEXT NOT NULL,
+        plan_label TEXT NOT NULL,
+        days INTEGER NOT NULL,
+        price_bdt INTEGER NOT NULL,
+        sender_number TEXT NOT NULL,
+        transaction_id TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        expires_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_subpay_created ON subscription_payments(created_at);
+      CREATE INDEX IF NOT EXISTS idx_subpay_device ON subscription_payments(device_hash);
+
+      CREATE TABLE IF NOT EXISTS ban_appeals (
+        id TEXT PRIMARY KEY,
+        ban_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        contact_note TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        reviewed_at TEXT,
+        review_note TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS notices (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        notice_type TEXT NOT NULL DEFAULT 'center',
+        audience TEXT NOT NULL DEFAULT 'all',
+        severity TEXT NOT NULL DEFAULT 'info',
+        published INTEGER NOT NULL DEFAULT 1,
+        starts_at TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS support_tickets (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        message TEXT NOT NULL,
+        reply_ref TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_users (
+        id TEXT PRIMARY KEY,
+        username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        totp_enabled INTEGER NOT NULL DEFAULT 0,
+        totp_secret TEXT,
+        recovery_codes_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        last_login_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_sessions (
+        token_hash TEXT PRIMARY KEY,
+        admin_id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        ip_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        FOREIGN KEY (admin_id) REFERENCES admin_users(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        admin_username TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL DEFAULT '',
+        metadata TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+    `);
+
+    const existingConfig = this.db.prepare('SELECT id FROM site_config WHERE id = 1').get();
+    if (!existingConfig) {
+      this.db
+        .prepare('INSERT INTO site_config (id, config_json, updated_at) VALUES (1, ?, ?)')
+        .run(JSON.stringify(DEFAULT_CONFIG), new Date().toISOString());
+    }
+
+    const migrationCheck = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 1')
+      .get();
+    if (!migrationCheck) {
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)')
+        .run(new Date().toISOString());
+    }
+
+    const migrationV2 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 2')
+      .get();
+    if (!migrationV2) {
+      const cfgRow = this.db.prepare('SELECT config_json FROM site_config WHERE id = 1').get();
+      if (cfgRow && typeof cfgRow.config_json === 'string') {
+        try {
+          const parsed = JSON.parse(cfgRow.config_json) as Partial<SiteConfig>;
+          parsed.maxMessageLength = 0;
+          parsed.rateLimitPerMinute = 0;
+          this.db
+            .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
+            .run(JSON.stringify(parsed), new Date().toISOString());
+        } catch {
+          // ignore malformed config
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?)')
+        .run(new Date().toISOString());
+    }
+
+    const migrationV3 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 3')
+      .get();
+    if (!migrationV3) {
+      const cols = this.db.prepare('PRAGMA table_info(bans)').all();
+      const hasDeviceHash = cols.some((c) => String(c.name) === 'device_hash');
+      if (!hasDeviceHash) {
+        this.db.exec('ALTER TABLE bans ADD COLUMN device_hash TEXT;');
+      }
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)')
+        .run(new Date().toISOString());
+    }
+
+    const migrationV4 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 4')
+      .get();
+    if (!migrationV4) {
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)')
+        .run(new Date().toISOString());
+    }
+
+    const migrationV5 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 5')
+      .get();
+    if (!migrationV5) {
+      const vsCols = this.db.prepare('PRAGMA table_info(visitor_sessions)').all();
+      const hasVsDeviceHash = vsCols.some((c) => String(c.name) === 'device_hash');
+      if (!hasVsDeviceHash) {
+        this.db.exec('ALTER TABLE visitor_sessions ADD COLUMN device_hash TEXT;');
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_vs_visitor ON visitor_sessions(visitor_hash);');
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_vs_device ON visitor_sessions(device_hash);');
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)')
+        .run(new Date().toISOString());
+    }
+
+    // Reset stale online flags on server boot
+    this.db.prepare('UPDATE visitor_sessions SET is_online = 0').run();
+  }
+
+  getConfig(): SiteConfig {
+    const row = this.db.prepare('SELECT config_json FROM site_config WHERE id = 1').get();
+    if (!row || typeof row.config_json !== 'string') return { ...DEFAULT_CONFIG };
+    try {
+      const parsed = JSON.parse(row.config_json) as Partial<SiteConfig>;
+      return { ...DEFAULT_CONFIG, ...parsed };
+    } catch {
+      return { ...DEFAULT_CONFIG };
+    }
+  }
+
+  updateConfig(patch: Partial<SiteConfig>): SiteConfig {
+    const current = this.getConfig();
+    const merged: SiteConfig = {
+      ...current,
+      ...patch,
+      bannedWords: Array.isArray(patch.bannedWords)
+        ? patch.bannedWords.map((w) => String(w).trim()).filter(Boolean).slice(0, 500)
+        : current.bannedWords,
+      maxMessageLength: (() => {
+        const val = Number(patch.maxMessageLength ?? current.maxMessageLength);
+        return !Number.isFinite(val) || val <= 0 ? 0 : Math.min(100000, Math.max(20, Math.floor(val)));
+      })(),
+      rateLimitPerMinute: (() => {
+        const val = Number(patch.rateLimitPerMinute ?? current.rateLimitPerMinute);
+        return !Number.isFinite(val) || val <= 0 ? 0 : Math.min(10000, Math.max(1, Math.floor(val)));
+      })(),
+      sessionTtlMinutes: Math.min(1440, Math.max(15, Number(patch.sessionTtlMinutes ?? current.sessionTtlMinutes))),
+      reportRetentionDays: Math.min(365, Math.max(7, Number(patch.reportRetentionDays ?? current.reportRetentionDays))),
+      autoBanWarningThreshold: Math.min(20, Math.max(1, Number(patch.autoBanWarningThreshold ?? current.autoBanWarningThreshold))),
+      dailyFreeMessageLimit: Math.min(100000, Math.max(1, Math.floor(Number(patch.dailyFreeMessageLimit ?? current.dailyFreeMessageLimit) || 20))),
+      bkashNumber: String(patch.bkashNumber ?? current.bkashNumber).trim().slice(0, 32),
+      bkashInstructions: String(patch.bkashInstructions ?? current.bkashInstructions).trim().slice(0, 600),
+      subscriptionPlans: Array.isArray(patch.subscriptionPlans)
+        ? patch.subscriptionPlans
+            .map((p, idx): SubscriptionPlan | null => {
+              const label = String(p?.label || '').trim().slice(0, 60);
+              const days = Math.max(1, Math.min(3650, Math.floor(Number(p?.days || 0))));
+              const priceBdt = Math.max(1, Math.min(100000, Math.floor(Number(p?.priceBdt || 0))));
+              if (!label || !Number.isFinite(days) || !Number.isFinite(priceBdt)) return null;
+              const id = String(p?.id || `plan_${days}d_${idx}`).trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || `plan_${idx}`;
+              return { id, label, days, priceBdt };
+            })
+            .filter((p): p is SubscriptionPlan => p !== null)
+            .slice(0, 8)
+        : current.subscriptionPlans,
+    };
+    this.db
+      .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
+      .run(JSON.stringify(merged), new Date().toISOString());
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+    } catch {
+      // ignore if checkpoint is temporarily busy
+    }
+    return merged;
+  }
+
+  upsertVisitorSession(params: {
+    sessionId: string;
+    visitorHash: string;
+    deviceHash?: string;
+    ipHash: string;
+    countryCode: string;
+    countryName: string;
+    recordVisit: boolean;
+  }) {
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare('SELECT id FROM visitor_sessions WHERE id = ?')
+      .get(params.sessionId);
+
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO visitor_sessions (id, visitor_hash, device_hash, ip_hash, country_code, country_name, first_visit, last_active, is_online)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
+        )
+        .run(
+          params.sessionId,
+          params.visitorHash,
+          params.deviceHash || null,
+          params.ipHash,
+          params.countryCode,
+          params.countryName,
+          now,
+          now
+        );
+    } else {
+      this.db
+        .prepare(
+          `UPDATE visitor_sessions
+           SET last_active = ?, ip_hash = ?, visitor_hash = ?,
+               device_hash = COALESCE(?, device_hash),
+               country_code = ?, country_name = ?
+           WHERE id = ?`
+        )
+        .run(
+          now,
+          params.ipHash,
+          params.visitorHash,
+          params.deviceHash || null,
+          params.countryCode,
+          params.countryName,
+          params.sessionId
+        );
+    }
+
+    if (params.recordVisit) {
+      this.db
+        .prepare(
+          `INSERT INTO visit_events (visitor_hash, session_id, country_code, country_name, created_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(params.visitorHash, params.sessionId, params.countryCode, params.countryName, now);
+    }
+  }
+
+  setSessionOnline(sessionId: string, online: boolean) {
+    this.db
+      .prepare('UPDATE visitor_sessions SET is_online = ?, last_active = ? WHERE id = ?')
+      .run(online ? 1 : 0, new Date().toISOString(), sessionId);
+  }
+
+  touchSession(sessionId: string) {
+    this.db
+      .prepare('UPDATE visitor_sessions SET last_active = ? WHERE id = ?')
+      .run(new Date().toISOString(), sessionId);
+  }
+
+  incrementSessionWarning(sessionId: string): number {
+    this.db
+      .prepare('UPDATE visitor_sessions SET warning_count = warning_count + 1 WHERE id = ?')
+      .run(sessionId);
+    const row = this.db
+      .prepare('SELECT warning_count FROM visitor_sessions WHERE id = ?')
+      .get(sessionId);
+    return Number(row?.warning_count || 0);
+  }
+
+  createConversation(id: string, sessionA: string, sessionB: string, scope: string, language: string) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO conversations (id, session_a, session_b, scope, language, started_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, sessionA, sessionB, scope, language, now);
+    this.db
+      .prepare('UPDATE visitor_sessions SET conversation_count = conversation_count + 1 WHERE id IN (?, ?)')
+      .run(sessionA, sessionB);
+  }
+
+  recordMessageEvent(conversationId: string, sender: string, recipient: string, blocked: boolean) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO message_events (conversation_id, sender_session, recipient_session, created_at, blocked)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(conversationId, sender, recipient, now, blocked ? 1 : 0);
+
+    if (!blocked) {
+      this.db
+        .prepare('UPDATE conversations SET message_count = message_count + 1 WHERE id = ?')
+        .run(conversationId);
+      this.db
+        .prepare('UPDATE visitor_sessions SET message_count = message_count + 1, last_active = ? WHERE id = ?')
+        .run(now, sender);
+    }
+  }
+
+  endConversation(conversationId: string, reason: 'ended' | 'skipped' | 'disconnected' | 'reported' | 'admin_closed') {
+    const row = this.db
+      .prepare('SELECT started_at, ended_at FROM conversations WHERE id = ?')
+      .get(conversationId);
+    if (!row || row.ended_at) return;
+    const nowMs = Date.now();
+    const startMs = Date.parse(String(row.started_at)) || nowMs;
+    const durationSeconds = Math.max(0, Math.round((nowMs - startMs) / 1000));
+    this.db
+      .prepare('UPDATE conversations SET ended_at = ?, end_reason = ?, duration_seconds = ? WHERE id = ?')
+      .run(new Date(nowMs).toISOString(), reason, durationSeconds, conversationId);
+  }
+
+  getActiveBan(params: {
+    sessionId?: string;
+    ipHash?: string;
+    visitorHash?: string;
+    deviceHash?: string;
+  }): ActiveBanInfo | null {
+    const now = new Date().toISOString();
+    // Auto-expire past temporary bans
+    this.db
+      .prepare(
+        `UPDATE bans SET active = 0
+         WHERE active = 1 AND ban_type = 'temporary' AND expires_at IS NOT NULL AND expires_at <= ?`
+      )
+      .run(now);
+
+    const conditions: string[] = [];
+    const args: unknown[] = [];
+    if (params.sessionId) {
+      conditions.push('session_id = ?');
+      args.push(params.sessionId);
+    }
+    if (params.ipHash) {
+      conditions.push('ip_hash = ?');
+      args.push(params.ipHash);
+    }
+    if (params.visitorHash) {
+      conditions.push('visitor_hash = ?');
+      args.push(params.visitorHash);
+    }
+    if (params.deviceHash) {
+      conditions.push('device_hash = ?');
+      args.push(params.deviceHash);
+    }
+    if (conditions.length === 0) return null;
+
+    const row = this.db
+      .prepare(
+        `SELECT id, reason, ban_type, expires_at, created_at
+         FROM bans
+         WHERE active = 1 AND (${conditions.join(' OR ')})
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(...args);
+
+    if (!row) return null;
+    return {
+      banId: String(row.id),
+      reason: String(row.reason),
+      banType: row.ban_type === 'permanent' ? 'permanent' : 'temporary',
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  createBan(params: {
+    sessionId?: string | null;
+    ipHash?: string | null;
+    visitorHash?: string | null;
+    deviceHash?: string | null;
+    reason: string;
+    banType: 'temporary' | 'permanent';
+    durationHours?: number;
+    createdBy: string;
+  }): ActiveBanInfo {
+    const id = `BAN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const now = new Date();
+    const expiresAt =
+      params.banType === 'temporary'
+        ? new Date(now.getTime() + Math.max(1, params.durationHours || 24) * 3600 * 1000).toISOString()
+        : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO bans (id, session_id, ip_hash, visitor_hash, device_hash, reason, ban_type, active, created_at, expires_at, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+      )
+      .run(
+        id,
+        params.sessionId || null,
+        params.ipHash || null,
+        params.visitorHash || null,
+        params.deviceHash || null,
+        params.reason,
+        params.banType,
+        now.toISOString(),
+        expiresAt,
+        params.createdBy
+      );
+
+    if (params.deviceHash) {
+      this.db
+        .prepare("UPDATE flagged_users SET status = 'banned' WHERE device_hash = ?")
+        .run(params.deviceHash);
+    }
+
+    return {
+      banId: id,
+      reason: params.reason,
+      banType: params.banType,
+      expiresAt,
+      createdAt: now.toISOString(),
+    };
+  }
+
+  recordFlaggedUser(params: {
+    sessionId: string;
+    deviceHash: string;
+    ipHash: string;
+    visitorHash: string;
+    countryName: string;
+    rule: string;
+    reason: string;
+    excerpt: string;
+  }): number {
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare('SELECT id, violation_count FROM flagged_users WHERE device_hash = ?')
+      .get(params.deviceHash);
+
+    if (existing) {
+      const nextCount = Number(existing.violation_count || 0) + 1;
+      this.db
+        .prepare(
+          `UPDATE flagged_users
+           SET session_id = ?, ip_hash = ?, visitor_hash = ?, country_name = ?,
+               violation_count = ?, last_rule = ?, last_reason = ?, last_excerpt = ?,
+               status = CASE WHEN status = 'banned' THEN 'banned' ELSE 'flagged' END,
+               last_flagged_at = ?
+           WHERE device_hash = ?`
+        )
+        .run(
+          params.sessionId,
+          params.ipHash,
+          params.visitorHash,
+          params.countryName,
+          nextCount,
+          params.rule,
+          params.reason.slice(0, 260),
+          params.excerpt.slice(0, 180),
+          now,
+          params.deviceHash
+        );
+      return nextCount;
+    }
+
+    const id = `FLG-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    this.db
+      .prepare(
+        `INSERT INTO flagged_users (id, session_id, device_hash, ip_hash, visitor_hash, country_name, violation_count, last_rule, last_reason, last_excerpt, status, first_flagged_at, last_flagged_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'flagged', ?, ?)`
+      )
+      .run(
+        id,
+        params.sessionId,
+        params.deviceHash,
+        params.ipHash,
+        params.visitorHash,
+        params.countryName,
+        params.rule,
+        params.reason.slice(0, 260),
+        params.excerpt.slice(0, 180),
+        now,
+        now
+      );
+    return 1;
+  }
+
+  getFlaggedUsers() {
+    const rows = this.db
+      .prepare('SELECT * FROM flagged_users ORDER BY CASE status WHEN \'flagged\' THEN 0 WHEN \'banned\' THEN 1 ELSE 2 END, last_flagged_at DESC LIMIT 200')
+      .all();
+
+    return rows.map((r) => {
+      const deviceHash = String(r.device_hash);
+      const ipHash = String(r.ip_hash);
+      const visitorHash = String(r.visitor_hash);
+      const sessionId = String(r.session_id);
+      const ban = this.getActiveBan({ sessionId, ipHash, visitorHash, deviceHash });
+      return {
+        id: String(r.id),
+        sessionId,
+        sessionShort: shortSessionLabel(sessionId),
+        deviceShort: `dev_${deviceHash.slice(0, 8)}`,
+        deviceHash,
+        ipHash,
+        visitorHash,
+        countryName: String(r.country_name || 'Global'),
+        violationCount: Number(r.violation_count || 1),
+        lastRule: String(r.last_rule || 'banned_word'),
+        lastReason: String(r.last_reason || ''),
+        lastExcerpt: String(r.last_excerpt || ''),
+        status: (ban ? 'banned' : String(r.status || 'flagged')) as 'flagged' | 'banned' | 'cleared',
+        banId: ban?.banId || null,
+        firstFlaggedAt: String(r.first_flagged_at),
+        lastFlaggedAt: String(r.last_flagged_at),
+      };
+    });
+  }
+
+  getFlaggedUserById(id: string) {
+    const r = this.db.prepare('SELECT * FROM flagged_users WHERE id = ?').get(id);
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      deviceHash: String(r.device_hash),
+      ipHash: String(r.ip_hash),
+      visitorHash: String(r.visitor_hash),
+    };
+  }
+
+  clearFlaggedUser(id: string) {
+    this.db.prepare("UPDATE flagged_users SET status = 'cleared' WHERE id = ?").run(id);
+  }
+
+  liftBansForFlaggedUser(id: string) {
+    const row = this.getFlaggedUserById(id);
+    if (!row) return;
+    this.db
+      .prepare('UPDATE bans SET active = 0 WHERE device_hash = ? OR visitor_hash = ? OR ip_hash = ? OR session_id = ?')
+      .run(row.deviceHash, row.visitorHash, row.ipHash, row.sessionId);
+    this.db.prepare("UPDATE flagged_users SET status = 'cleared' WHERE id = ?").run(id);
+  }
+
+  getDeviceHashForSession(sessionId: string): string | null {
+    const vsRow = this.db
+      .prepare('SELECT device_hash FROM visitor_sessions WHERE id = ? AND device_hash IS NOT NULL AND device_hash != \'\' LIMIT 1')
+      .get(sessionId);
+    if (vsRow && vsRow.device_hash) return String(vsRow.device_hash);
+    const flaggedRow = this.db
+      .prepare('SELECT device_hash FROM flagged_users WHERE session_id = ? ORDER BY last_flagged_at DESC LIMIT 1')
+      .get(sessionId);
+    if (flaggedRow && flaggedRow.device_hash) return String(flaggedRow.device_hash);
+    const banRow = this.db
+      .prepare('SELECT device_hash FROM bans WHERE session_id = ? AND device_hash IS NOT NULL AND device_hash != \'\' ORDER BY created_at DESC LIMIT 1')
+      .get(sessionId);
+    return banRow && banRow.device_hash ? String(banRow.device_hash) : null;
+  }
+
+  liftBansForSession(sessionId: string) {
+    const session = this.db
+      .prepare('SELECT ip_hash, visitor_hash, device_hash FROM visitor_sessions WHERE id = ?')
+      .get(sessionId);
+    const deviceHash =
+      (session && session.device_hash ? String(session.device_hash) : null) ||
+      this.getDeviceHashForSession(sessionId);
+    if (session && deviceHash) {
+      this.db
+        .prepare('UPDATE bans SET active = 0 WHERE session_id = ? OR visitor_hash = ? OR ip_hash = ? OR device_hash = ?')
+        .run(sessionId, session.visitor_hash, session.ip_hash, deviceHash);
+      this.db.prepare("UPDATE flagged_users SET status = 'cleared' WHERE device_hash = ?").run(deviceHash);
+    } else if (session) {
+      this.db
+        .prepare('UPDATE bans SET active = 0 WHERE session_id = ? OR visitor_hash = ? OR ip_hash = ?')
+        .run(sessionId, session.visitor_hash, session.ip_hash);
+      this.db.prepare("UPDATE flagged_users SET status = 'cleared' WHERE session_id = ?").run(sessionId);
+    } else {
+      this.db.prepare('UPDATE bans SET active = 0 WHERE session_id = ?').run(sessionId);
+      this.db.prepare("UPDATE flagged_users SET status = 'cleared' WHERE session_id = ?").run(sessionId);
+    }
+  }
+
+  liftBanById(banId: string) {
+    const ban = this.db.prepare('SELECT device_hash, session_id FROM bans WHERE id = ?').get(banId);
+    this.db.prepare('UPDATE bans SET active = 0 WHERE id = ?').run(banId);
+    if (ban?.device_hash) {
+      this.db.prepare("UPDATE flagged_users SET status = 'cleared' WHERE device_hash = ?").run(String(ban.device_hash));
+    } else if (ban?.session_id) {
+      this.db.prepare("UPDATE flagged_users SET status = 'cleared' WHERE session_id = ?").run(String(ban.session_id));
+    }
+  }
+
+  createReport(params: {
+    conversationId: string;
+    reporterSession: string;
+    reportedSession: string;
+    reason: string;
+    details: string;
+    snapshot: { senderRole: 'reporter' | 'reported'; body: string; createdAt: number }[];
+  }): string {
+    const id = `RPT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const config = this.getConfig();
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + config.reportRetentionDays * 86400 * 1000).toISOString();
+    const trimmed = params.snapshot.slice(-50);
+
+    this.db
+      .prepare(
+        `INSERT INTO reports (id, conversation_id, reporter_session, reported_session, reason, details, snapshot_json, message_count, status, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`
+      )
+      .run(
+        id,
+        params.conversationId,
+        params.reporterSession,
+        params.reportedSession,
+        params.reason,
+        params.details.slice(0, 600),
+        JSON.stringify(trimmed),
+        trimmed.length,
+        now.toISOString(),
+        expiresAt
+      );
+
+    this.db
+      .prepare('UPDATE conversations SET reported = 1 WHERE id = ?')
+      .run(params.conversationId);
+    this.db
+      .prepare('UPDATE visitor_sessions SET report_count = report_count + 1 WHERE id = ?')
+      .run(params.reportedSession);
+
+    return id;
+  }
+
+  getActiveNotices(audienceFilter?: 'all' | 'active_chat'): NoticeItem[] {
+    const now = new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM notices
+         WHERE published = 1
+           AND (starts_at IS NULL OR starts_at = '' OR starts_at <= ?)
+           AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
+         ORDER BY created_at DESC`
+      )
+      .all(now, now);
+
+    return rows
+      .map(this.mapNoticeRow)
+      .filter((n) => (audienceFilter ? n.audience === audienceFilter || n.audience === 'all' : true));
+  }
+
+  getAllNotices(): NoticeItem[] {
+    const rows = this.db.prepare('SELECT * FROM notices ORDER BY created_at DESC').all();
+    return rows.map(this.mapNoticeRow);
+  }
+
+  private mapNoticeRow(row: Record<string, unknown>): NoticeItem {
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      body: String(row.body),
+      noticeType: (row.notice_type as NoticeItem['noticeType']) || 'center',
+      audience: (row.audience as NoticeItem['audience']) || 'all',
+      severity: (row.severity as NoticeItem['severity']) || 'info',
+      published: Number(row.published) === 1,
+      startsAt: row.starts_at ? String(row.starts_at) : null,
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertNotice(input: Partial<NoticeItem> & { title: string; body: string }): NoticeItem {
+    const now = new Date().toISOString();
+    if (input.id) {
+      this.db
+        .prepare(
+          `UPDATE notices
+           SET title = ?, body = ?, notice_type = ?, audience = ?, severity = ?, published = ?, starts_at = ?, expires_at = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.title.slice(0, 140),
+          input.body.slice(0, 2000),
+          input.noticeType || 'center',
+          input.audience || 'all',
+          input.severity || 'info',
+          input.published === false ? 0 : 1,
+          input.startsAt || null,
+          input.expiresAt || null,
+          now,
+          input.id
+        );
+      const updated = this.db.prepare('SELECT * FROM notices WHERE id = ?').get(input.id);
+      if (updated) return this.mapNoticeRow(updated);
+    }
+
+    const id = `NTC-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    this.db
+      .prepare(
+        `INSERT INTO notices (id, title, body, notice_type, audience, severity, published, starts_at, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.title.slice(0, 140),
+        input.body.slice(0, 2000),
+        input.noticeType || 'center',
+        input.audience || 'all',
+        input.severity || 'info',
+        input.published === false ? 0 : 1,
+        input.startsAt || null,
+        input.expiresAt || null,
+        now,
+        now
+      );
+    const created = this.db.prepare('SELECT * FROM notices WHERE id = ?').get(id);
+    return this.mapNoticeRow(created!);
+  }
+
+  deleteNotice(id: string) {
+    this.db.prepare('DELETE FROM notices WHERE id = ?').run(id);
+  }
+
+  createAppeal(banId: string, reason: string, contactNote: string): string {
+    const id = `APL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    this.db
+      .prepare(
+        `INSERT INTO ban_appeals (id, ban_id, reason, contact_note, status, created_at)
+         VALUES (?, ?, ?, ?, 'pending', ?)`
+      )
+      .run(id, banId.trim().toUpperCase(), reason.slice(0, 1200), contactNote.slice(0, 200), new Date().toISOString());
+    return id;
+  }
+
+  getAppeals(): AdminAppealRecord[] {
+    const rows = this.db.prepare('SELECT * FROM ban_appeals ORDER BY created_at DESC LIMIT 200').all();
+    return rows.map((r) => ({
+      id: String(r.id),
+      banId: String(r.ban_id),
+      reason: String(r.reason),
+      contactNote: String(r.contact_note || ''),
+      status: (r.status as AdminAppealRecord['status']) || 'pending',
+      createdAt: String(r.created_at),
+      reviewedAt: r.reviewed_at ? String(r.reviewed_at) : null,
+      reviewNote: r.review_note ? String(r.review_note) : null,
+    }));
+  }
+
+  reviewAppeal(id: string, status: 'approved' | 'rejected', note: string) {
+    const appeal = this.db.prepare('SELECT ban_id FROM ban_appeals WHERE id = ?').get(id);
+    if (!appeal) return false;
+    this.db
+      .prepare('UPDATE ban_appeals SET status = ?, reviewed_at = ?, review_note = ? WHERE id = ?')
+      .run(status, new Date().toISOString(), note.slice(0, 400), id);
+    if (status === 'approved') {
+      this.liftBanById(String(appeal.ban_id));
+    }
+    return true;
+  }
+
+  createSupportTicket(category: string, subject: string, message: string): { id: string; replyRef: string } {
+    const id = `SUP-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const replyRef = crypto.randomBytes(3).toString('hex').toUpperCase();
+    this.db
+      .prepare(
+        `INSERT INTO support_tickets (id, category, subject, message, reply_ref, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'open', ?)`
+      )
+      .run(id, category.slice(0, 60), subject.slice(0, 140), message.slice(0, 2000), replyRef, new Date().toISOString());
+    return { id, replyRef };
+  }
+
+  getSupportTickets(): AdminSupportTicket[] {
+    const rows = this.db.prepare('SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT 200').all();
+    return rows.map((r) => ({
+      id: String(r.id),
+      category: String(r.category),
+      subject: String(r.subject),
+      message: String(r.message),
+      replyRef: String(r.reply_ref),
+      status: r.status === 'resolved' ? 'resolved' : 'open',
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  resolveSupportTicket(id: string, status: 'open' | 'resolved') {
+    this.db.prepare('UPDATE support_tickets SET status = ? WHERE id = ?').run(status, id);
+  }
+
+  // Admin accounts
+  countAdmins(): number {
+    const row = this.db.prepare('SELECT COUNT(*) as cnt FROM admin_users').get();
+    return Number(row?.cnt || 0);
+  }
+
+  getAdminByUsername(username: string): DbAdminUser | null {
+    const row = this.db
+      .prepare('SELECT * FROM admin_users WHERE lower(username) = lower(?)')
+      .get(username.trim());
+    return row ? this.mapAdminRow(row) : null;
+  }
+
+  getAdminById(id: string): DbAdminUser | null {
+    const row = this.db.prepare('SELECT * FROM admin_users WHERE id = ?').get(id);
+    return row ? this.mapAdminRow(row) : null;
+  }
+
+  private mapAdminRow(row: Record<string, unknown>): DbAdminUser {
+    let codes: string[] = [];
+    try {
+      codes = JSON.parse(String(row.recovery_codes_json || '[]'));
+    } catch {
+      codes = [];
+    }
+    return {
+      id: String(row.id),
+      username: String(row.username),
+      passwordHash: String(row.password_hash),
+      totpEnabled: Number(row.totp_enabled) === 1,
+      totpSecret: row.totp_secret ? String(row.totp_secret) : null,
+      recoveryCodesHash: Array.isArray(codes) ? codes : [],
+      createdAt: String(row.created_at),
+      lastLoginAt: row.last_login_at ? String(row.last_login_at) : null,
+    };
+  }
+
+  createAdmin(username: string, passwordHash: string): DbAdminUser {
+    const id = `ADM-${crypto.randomBytes(6).toString('hex')}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO admin_users (id, username, password_hash, totp_enabled, totp_secret, recovery_codes_json, created_at)
+         VALUES (?, ?, ?, 0, NULL, '[]', ?)`
+      )
+      .run(id, username.trim(), passwordHash, now);
+    return this.getAdminById(id)!;
+  }
+
+  updateAdminLogin(id: string) {
+    this.db
+      .prepare('UPDATE admin_users SET last_login_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), id);
+  }
+
+  updateAdminPassword(id: string, passwordHash: string) {
+    this.db.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?').run(passwordHash, id);
+  }
+
+  setAdminTotp(id: string, enabled: boolean, secret: string | null, recoveryCodesHash: string[]) {
+    this.db
+      .prepare(
+        'UPDATE admin_users SET totp_enabled = ?, totp_secret = ?, recovery_codes_json = ? WHERE id = ?'
+      )
+      .run(enabled ? 1 : 0, secret, JSON.stringify(recoveryCodesHash), id);
+  }
+
+  createAdminSession(tokenHash: string, adminId: string, username: string, ipHash: string, hours = 12) {
+    const now = new Date();
+    const expires = new Date(now.getTime() + hours * 3600 * 1000);
+    this.db
+      .prepare(
+        `INSERT INTO admin_sessions (token_hash, admin_id, username, ip_hash, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(tokenHash, adminId, username, ipHash, now.toISOString(), expires.toISOString());
+  }
+
+  getAdminSession(tokenHash: string): { adminId: string; username: string; expiresAt: string } | null {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare('SELECT admin_id, username, expires_at FROM admin_sessions WHERE token_hash = ? AND expires_at > ?')
+      .get(tokenHash, now);
+    if (!row) return null;
+    return {
+      adminId: String(row.admin_id),
+      username: String(row.username),
+      expiresAt: String(row.expires_at),
+    };
+  }
+
+  deleteAdminSession(tokenHash: string) {
+    this.db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(tokenHash);
+  }
+
+  logAudit(adminUsername: string, action: string, targetType: string, targetId = '', metadata = '') {
+    const id = `AUD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (id, admin_username, action, target_type, target_id, metadata, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, adminUsername, action, targetType, targetId, metadata.slice(0, 600), new Date().toISOString());
+  }
+
+  getAuditLogs(limit = 150): AdminAuditLog[] {
+    const rows = this.db
+      .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?')
+      .all(limit);
+    return rows.map((r) => ({
+      id: String(r.id),
+      adminUsername: String(r.admin_username),
+      action: String(r.action),
+      targetType: String(r.target_type),
+      targetId: String(r.target_id || ''),
+      metadata: String(r.metadata || ''),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  getReports(statusFilter?: string): AdminReportRecord[] {
+    const rows =
+      statusFilter && statusFilter !== 'all'
+        ? this.db
+            .prepare('SELECT * FROM reports WHERE status = ? ORDER BY created_at DESC LIMIT 200')
+            .all(statusFilter)
+        : this.db.prepare('SELECT * FROM reports ORDER BY created_at DESC LIMIT 200').all();
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      conversationId: String(r.conversation_id),
+      reporterSessionShort: shortSessionLabel(String(r.reporter_session)),
+      reportedSessionId: String(r.reported_session),
+      reportedSessionShort: shortSessionLabel(String(r.reported_session)),
+      reason: String(r.reason),
+      details: String(r.details || ''),
+      status: (r.status as AdminReportRecord['status']) || 'open',
+      messageCount: Number(r.message_count || 0),
+      createdAt: String(r.created_at),
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+      resolutionNote: r.resolution_note ? String(r.resolution_note) : null,
+    }));
+  }
+
+  getReportSnapshot(id: string): {
+    report: AdminReportRecord;
+    messages: { senderRole: 'reporter' | 'reported'; body: string; createdAt: number }[];
+  } | null {
+    const r = this.db.prepare('SELECT * FROM reports WHERE id = ?').get(id);
+    if (!r) return null;
+    let messages: { senderRole: 'reporter' | 'reported'; body: string; createdAt: number }[] = [];
+    try {
+      messages = JSON.parse(String(r.snapshot_json || '[]'));
+    } catch {
+      messages = [];
+    }
+    return {
+      report: {
+        id: String(r.id),
+        conversationId: String(r.conversation_id),
+        reporterSessionShort: shortSessionLabel(String(r.reporter_session)),
+        reportedSessionId: String(r.reported_session),
+        reportedSessionShort: shortSessionLabel(String(r.reported_session)),
+        reason: String(r.reason),
+        details: String(r.details || ''),
+        status: (r.status as AdminReportRecord['status']) || 'open',
+        messageCount: Number(r.message_count || 0),
+        createdAt: String(r.created_at),
+        resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+        resolutionNote: r.resolution_note ? String(r.resolution_note) : null,
+      },
+      messages,
+    };
+  }
+
+  updateReportStatus(id: string, status: AdminReportRecord['status'], note: string) {
+    const resolvedAt = status === 'resolved' || status === 'dismissed' ? new Date().toISOString() : null;
+    this.db
+      .prepare('UPDATE reports SET status = ?, resolved_at = ?, resolution_note = ? WHERE id = ?')
+      .run(status, resolvedAt, note.slice(0, 500), id);
+  }
+
+  getSessionsForAdmin(
+    liveState: Map<string, { inChat: boolean; inQueue: boolean }>
+  ): AdminSessionRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM visitor_sessions ORDER BY last_active DESC LIMIT 500')
+      .all();
+
+    // Group rows by unique device_hash (when known) or visitor_hash so one user always appears once
+    const groups = new Map<
+      string,
+      {
+        repRow: Record<string, unknown>;
+        repLive: { inChat: boolean; inQueue: boolean } | null;
+        online: boolean;
+        inChat: boolean;
+        inQueue: boolean;
+        firstVisit: string;
+        lastActive: string;
+        conversationCount: number;
+        messageCount: number;
+        reportCount: number;
+        warningCount: number;
+        deviceHash: string | null;
+        visitorHash: string;
+        ipHash: string;
+      }
+    >();
+
+    for (const r of rows) {
+      const id = String(r.id);
+      const visitorHash = String(r.visitor_hash);
+      const rawDeviceHash = r.device_hash ? String(r.device_hash) : '';
+      const deviceHash = rawDeviceHash || this.getDeviceHashForSession(id) || null;
+      const groupKey = deviceHash ? `d:${deviceHash}` : `v:${visitorHash}`;
+      const live = liveState.get(id) || null;
+      const firstVisit = String(r.first_visit);
+      const lastActive = String(r.last_active);
+      const existing = groups.get(groupKey);
+
+      if (!existing) {
+        groups.set(groupKey, {
+          repRow: r,
+          repLive: live,
+          online: Boolean(live),
+          inChat: Boolean(live?.inChat),
+          inQueue: Boolean(live?.inQueue),
+          firstVisit,
+          lastActive,
+          conversationCount: Number(r.conversation_count || 0),
+          messageCount: Number(r.message_count || 0),
+          reportCount: Number(r.report_count || 0),
+          warningCount: Number(r.warning_count || 0),
+          deviceHash,
+          visitorHash,
+          ipHash: String(r.ip_hash),
+        });
+      } else {
+        // Prefer currently-live session as representative row so ban/disconnect targets live socket
+        if (!existing.repLive && live) {
+          existing.repRow = r;
+          existing.repLive = live;
+          existing.ipHash = String(r.ip_hash);
+        }
+        if (live) {
+          existing.online = true;
+          if (live.inChat) existing.inChat = true;
+          if (live.inQueue) existing.inQueue = true;
+        }
+        if (firstVisit < existing.firstVisit) existing.firstVisit = firstVisit;
+        if (lastActive > existing.lastActive) existing.lastActive = lastActive;
+        if (!existing.deviceHash && deviceHash) existing.deviceHash = deviceHash;
+        existing.conversationCount += Number(r.conversation_count || 0);
+        existing.messageCount += Number(r.message_count || 0);
+        existing.reportCount += Number(r.report_count || 0);
+        existing.warningCount += Number(r.warning_count || 0);
+      }
+    }
+
+    const result: AdminSessionRecord[] = [];
+    for (const g of groups.values()) {
+      const id = String(g.repRow.id);
+      const ban = this.getActiveBan({
+        sessionId: id,
+        ipHash: g.ipHash,
+        visitorHash: g.visitorHash,
+        deviceHash: g.deviceHash || undefined,
+      });
+      let moderationStatus: AdminSessionRecord['moderationStatus'] = 'clear';
+      if (ban) moderationStatus = ban.banType === 'permanent' ? 'banned_perm' : 'banned_temp';
+      else if (g.warningCount > 0) moderationStatus = 'warned';
+
+      result.push({
+        id,
+        shortId: shortSessionLabel(id),
+        online: g.online,
+        inChat: g.inChat,
+        inQueue: g.inQueue,
+        countryCode: String(g.repRow.country_code || 'UN'),
+        countryName: String(g.repRow.country_name || 'Global'),
+        firstVisit: g.firstVisit,
+        lastActive: g.lastActive,
+        conversationCount: g.conversationCount,
+        messageCount: g.messageCount,
+        reportCount: g.reportCount,
+        warningCount: g.warningCount,
+        moderationStatus,
+      });
+    }
+
+    result.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return b.lastActive.localeCompare(a.lastActive);
+    });
+    return result.slice(0, 200);
+  }
+
+  getSessionRow(sessionId: string): { id: string; ipHash: string; visitorHash: string; deviceHash: string | null } | null {
+    const row = this.db
+      .prepare('SELECT id, ip_hash, visitor_hash, device_hash FROM visitor_sessions WHERE id = ?')
+      .get(sessionId);
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      ipHash: String(row.ip_hash),
+      visitorHash: String(row.visitor_hash),
+      deviceHash: row.device_hash ? String(row.device_hash) : null,
+    };
+  }
+
+  getAnalytics(
+    range: AdminStatsSummary['range'],
+    liveMetrics: { onlineCount: number; activeConversations: number; waitingCount: number }
+  ): AdminStatsSummary {
+    const now = new Date();
+    let sinceIso = '1970-01-01T00:00:00.000Z';
+    if (range === '24h') sinceIso = new Date(now.getTime() - 24 * 3600 * 1000).toISOString();
+    else if (range === '7d') sinceIso = new Date(now.getTime() - 7 * 86400 * 1000).toISOString();
+    else if (range === '30d') sinceIso = new Date(now.getTime() - 30 * 86400 * 1000).toISOString();
+
+    const dayAgo = new Date(now.getTime() - 86400 * 1000).toISOString();
+    const weekAgo = new Date(now.getTime() - 7 * 86400 * 1000).toISOString();
+    const monthAgo = new Date(now.getTime() - 30 * 86400 * 1000).toISOString();
+
+    const totalUnique = Number(
+      this.db.prepare('SELECT COUNT(DISTINCT visitor_hash) AS c FROM visit_events WHERE created_at >= ?').get(sinceIso)?.c || 0
+    );
+    const totalVisits = Number(
+      this.db.prepare('SELECT COUNT(*) AS c FROM visit_events WHERE created_at >= ?').get(sinceIso)?.c || 0
+    );
+    const activeSessions = Number(
+      this.db.prepare('SELECT COUNT(*) AS c FROM visitor_sessions WHERE last_active >= ?').get(new Date(now.getTime() - 15 * 60 * 1000).toISOString())?.c || 0
+    );
+    const dailyVisitors = Number(
+      this.db.prepare('SELECT COUNT(DISTINCT visitor_hash) AS c FROM visit_events WHERE created_at >= ?').get(dayAgo)?.c || 0
+    );
+    const weeklyVisitors = Number(
+      this.db.prepare('SELECT COUNT(DISTINCT visitor_hash) AS c FROM visit_events WHERE created_at >= ?').get(weekAgo)?.c || 0
+    );
+    const monthlyVisitors = Number(
+      this.db.prepare('SELECT COUNT(DISTINCT visitor_hash) AS c FROM visit_events WHERE created_at >= ?').get(monthAgo)?.c || 0
+    );
+
+    const convStats = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN end_reason = 'ended' THEN 1 ELSE 0 END) AS completed,
+           SUM(CASE WHEN end_reason = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+           SUM(CASE WHEN end_reason = 'disconnected' THEN 1 ELSE 0 END) AS disconnected,
+           SUM(CASE WHEN reported = 1 THEN 1 ELSE 0 END) AS reported,
+           AVG(CASE WHEN ended_at IS NOT NULL THEN duration_seconds END) AS avg_dur,
+           AVG(message_count) AS avg_msgs
+         FROM conversations WHERE started_at >= ?`
+      )
+      .get(sinceIso);
+
+    const msgSent = Number(
+      this.db
+        .prepare('SELECT COUNT(*) AS c FROM message_events WHERE blocked = 0 AND created_at >= ?')
+        .get(sinceIso)?.c || 0
+    );
+
+    // Hourly activity over last 24h (real DB records)
+    const hourlyBuckets = new Map<string, { visits: number; conversations: number; messages: number }>();
+    for (let i = 23; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 3600 * 1000);
+      const key = `${String(d.getUTCHours()).padStart(2, '0')}:00`;
+      hourlyBuckets.set(key, { visits: 0, conversations: 0, messages: 0 });
+    }
+    const visitHourRows = this.db
+      .prepare("SELECT strftime('%H:00', created_at) AS h, COUNT(*) AS c FROM visit_events WHERE created_at >= ? GROUP BY h")
+      .all(dayAgo);
+    for (const r of visitHourRows) {
+      const b = hourlyBuckets.get(String(r.h));
+      if (b) b.visits = Number(r.c || 0);
+    }
+    const convHourRows = this.db
+      .prepare("SELECT strftime('%H:00', started_at) AS h, COUNT(*) AS c FROM conversations WHERE started_at >= ? GROUP BY h")
+      .all(dayAgo);
+    for (const r of convHourRows) {
+      const b = hourlyBuckets.get(String(r.h));
+      if (b) b.conversations = Number(r.c || 0);
+    }
+    const msgHourRows = this.db
+      .prepare("SELECT strftime('%H:00', created_at) AS h, COUNT(*) AS c FROM message_events WHERE blocked = 0 AND created_at >= ? GROUP BY h")
+      .all(dayAgo);
+    for (const r of msgHourRows) {
+      const b = hourlyBuckets.get(String(r.h));
+      if (b) b.messages = Number(r.c || 0);
+    }
+
+    // Daily series over last 7 days
+    const dailyBuckets = new Map<string, { visitors: number; conversations: number; messages: number }>();
+    const daysBack = range === '30d' ? 30 : 7;
+    for (let i = daysBack - 1; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 86400 * 1000);
+      const key = d.toISOString().slice(0, 10);
+      dailyBuckets.set(key, { visitors: 0, conversations: 0, messages: 0 });
+    }
+    const seriesStart = new Date(now.getTime() - daysBack * 86400 * 1000).toISOString();
+    const dVisits = this.db
+      .prepare("SELECT substr(created_at, 1, 10) AS d, COUNT(DISTINCT visitor_hash) AS c FROM visit_events WHERE created_at >= ? GROUP BY d")
+      .all(seriesStart);
+    for (const r of dVisits) {
+      const b = dailyBuckets.get(String(r.d));
+      if (b) b.visitors = Number(r.c || 0);
+    }
+    const dConvs = this.db
+      .prepare("SELECT substr(started_at, 1, 10) AS d, COUNT(*) AS c FROM conversations WHERE started_at >= ? GROUP BY d")
+      .all(seriesStart);
+    for (const r of dConvs) {
+      const b = dailyBuckets.get(String(r.d));
+      if (b) b.conversations = Number(r.c || 0);
+    }
+    const dMsgs = this.db
+      .prepare("SELECT substr(created_at, 1, 10) AS d, COUNT(*) AS c FROM message_events WHERE blocked = 0 AND created_at >= ? GROUP BY d")
+      .all(seriesStart);
+    for (const r of dMsgs) {
+      const b = dailyBuckets.get(String(r.d));
+      if (b) b.messages = Number(r.c || 0);
+    }
+
+    const countryRows = this.db
+      .prepare(
+        `SELECT country_code, country_name, COUNT(*) AS visits
+         FROM visit_events WHERE created_at >= ?
+         GROUP BY country_code, country_name
+         ORDER BY visits DESC LIMIT 12`
+      )
+      .all(sinceIso);
+
+    return {
+      range,
+      totalUniqueVisitors: totalUnique,
+      totalVisits,
+      currentlyOnline: liveMetrics.onlineCount,
+      activeSessions: Math.max(activeSessions, liveMetrics.onlineCount),
+      dailyVisitors,
+      weeklyVisitors,
+      monthlyVisitors,
+      totalConnections: Number(convStats?.total || 0),
+      completedConversations: Number(convStats?.completed || 0),
+      activeConversations: liveMetrics.activeConversations,
+      messagesSent: msgSent,
+      messagesReceived: msgSent,
+      avgDurationSeconds: Math.round(Number(convStats?.avg_dur || 0)),
+      avgMessagesPerConversation: Number(Number(convStats?.avg_msgs || 0).toFixed(1)),
+      skippedConversations: Number(convStats?.skipped || 0),
+      disconnectedConversations: Number(convStats?.disconnected || 0),
+      reportedConversations: Number(convStats?.reported || 0),
+      hourlyActivity: Array.from(hourlyBuckets.entries()).map(([hour, v]) => ({ hour, ...v })),
+      dailySeries: Array.from(dailyBuckets.entries()).map(([date, v]) => ({ date, ...v })),
+      countryStats: countryRows.map((r) => ({
+        code: String(r.country_code),
+        name: String(r.country_name),
+        visits: Number(r.visits || 0),
+      })),
+    };
+  }
+
+  runRetentionCleanup() {
+    const now = new Date().toISOString();
+    // Purge expired reported snapshots per privacy policy
+    this.db.prepare('DELETE FROM reports WHERE expires_at <= ?').run(now);
+    // Purge expired admin sessions
+    this.db.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?').run(now);
+    // Deactivate expired temp bans
+    this.db
+      .prepare(
+        "UPDATE bans SET active = 0 WHERE active = 1 AND ban_type = 'temporary' AND expires_at IS NOT NULL AND expires_at <= ?"
+      )
+      .run(now);
+    // Expire elapsed device subscriptions
+    this.db
+      .prepare('UPDATE device_subscriptions SET active = 0 WHERE active = 1 AND expires_at <= ?')
+      .run(now);
+    this.db
+      .prepare("UPDATE subscription_payments SET status = 'expired' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?")
+      .run(now);
+  }
+
+  private getTodayDateKey(): string {
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  private getNextResetIso(): string {
+    const now = new Date();
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0)).toISOString();
+  }
+
+  getDailyMessageCount(deviceHash: string): number {
+    const dateKey = this.getTodayDateKey();
+    const row = this.db
+      .prepare('SELECT count FROM daily_message_usage WHERE device_hash = ? AND usage_date = ?')
+      .get(deviceHash, dateKey);
+    return Number(row?.count || 0);
+  }
+
+  incrementDailyMessageCount(deviceHash: string): number {
+    const dateKey = this.getTodayDateKey();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO daily_message_usage (device_hash, usage_date, count, updated_at)
+         VALUES (?, ?, 1, ?)
+         ON CONFLICT(device_hash, usage_date) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at`
+      )
+      .run(deviceHash, dateKey, now);
+    return this.getDailyMessageCount(deviceHash);
+  }
+
+  getSubscriptionStatus(deviceHash: string): PublicSubscriptionStatus {
+    const config = this.getConfig();
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare('UPDATE device_subscriptions SET active = 0 WHERE active = 1 AND device_hash = ? AND expires_at <= ?')
+      .run(deviceHash, nowIso);
+    this.db
+      .prepare("UPDATE subscription_payments SET status = 'expired' WHERE status = 'active' AND device_hash = ? AND expires_at IS NOT NULL AND expires_at <= ?")
+      .run(deviceHash, nowIso);
+
+    const sub = this.db
+      .prepare('SELECT plan_label, expires_at FROM device_subscriptions WHERE device_hash = ? AND active = 1 AND expires_at > ?')
+      .get(deviceHash, nowIso);
+    const pending = this.db
+      .prepare("SELECT id FROM subscription_payments WHERE device_hash = ? AND status = 'pending' LIMIT 1")
+      .get(deviceHash);
+
+    return {
+      active: Boolean(sub),
+      planLabel: sub ? String(sub.plan_label) : null,
+      expiresAt: sub ? String(sub.expires_at) : null,
+      messagesUsedToday: this.getDailyMessageCount(deviceHash),
+      dailyLimit: Math.max(1, config.dailyFreeMessageLimit || 20),
+      resetAt: this.getNextResetIso(),
+      pendingPayment: Boolean(pending),
+    };
+  }
+
+  createSubscriptionPayment(params: {
+    deviceHash: string;
+    sessionId: string;
+    plan: SubscriptionPlan;
+    senderNumber: string;
+    transactionId: string;
+    autoUnlock: boolean;
+  }): { paymentId: string; status: PublicSubscriptionStatus; duplicate?: boolean } {
+    const trx = params.transactionId.trim().toUpperCase();
+    const existingTrx = this.db
+      .prepare('SELECT id FROM subscription_payments WHERE upper(transaction_id) = ?')
+      .get(trx);
+    if (existingTrx) {
+      return { paymentId: '', status: this.getSubscriptionStatus(params.deviceHash), duplicate: true };
+    }
+
+    const now = new Date();
+    const paymentId = `PAY-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    let expiresAt: string | null = null;
+
+    if (params.autoUnlock) {
+      const currentSub = this.db
+        .prepare('SELECT expires_at FROM device_subscriptions WHERE device_hash = ? AND active = 1 AND expires_at > ?')
+        .get(params.deviceHash, now.toISOString());
+      const baseMs = currentSub ? new Date(String(currentSub.expires_at)).getTime() : now.getTime();
+      expiresAt = new Date(baseMs + params.plan.days * 86400 * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `INSERT INTO device_subscriptions (device_hash, plan_id, plan_label, days, price_bdt, active, started_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(device_hash) DO UPDATE SET
+             plan_id = excluded.plan_id,
+             plan_label = excluded.plan_label,
+             days = excluded.days,
+             price_bdt = excluded.price_bdt,
+             active = 1,
+             started_at = excluded.started_at,
+             expires_at = excluded.expires_at`
+        )
+        .run(
+          params.deviceHash,
+          params.plan.id,
+          params.plan.label,
+          params.plan.days,
+          params.plan.priceBdt,
+          now.toISOString(),
+          expiresAt
+        );
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO subscription_payments (id, device_hash, session_id, plan_id, plan_label, days, price_bdt, sender_number, transaction_id, status, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        paymentId,
+        params.deviceHash,
+        params.sessionId,
+        params.plan.id,
+        params.plan.label,
+        params.plan.days,
+        params.plan.priceBdt,
+        params.senderNumber,
+        trx,
+        params.autoUnlock ? 'active' : 'pending',
+        now.toISOString(),
+        expiresAt
+      );
+
+    return { paymentId, status: this.getSubscriptionStatus(params.deviceHash) };
+  }
+
+  getSubscriptionPayments(): AdminSubscriptionPayment[] {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare('UPDATE device_subscriptions SET active = 0 WHERE active = 1 AND expires_at <= ?')
+      .run(nowIso);
+    this.db
+      .prepare("UPDATE subscription_payments SET status = 'expired' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?")
+      .run(nowIso);
+
+    const rows = this.db
+      .prepare('SELECT * FROM subscription_payments ORDER BY created_at DESC LIMIT 200')
+      .all();
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      deviceHash: String(r.device_hash),
+      deviceShort: `dev_${String(r.device_hash).slice(0, 8)}`,
+      sessionShort: shortSessionLabel(String(r.session_id)),
+      planId: String(r.plan_id),
+      planLabel: String(r.plan_label),
+      days: Number(r.days || 1),
+      priceBdt: Number(r.price_bdt || 0),
+      senderNumber: String(r.sender_number),
+      transactionId: String(r.transaction_id),
+      status: (String(r.status) as AdminSubscriptionPayment['status']) || 'pending',
+      createdAt: String(r.created_at),
+      expiresAt: r.expires_at ? String(r.expires_at) : null,
+    }));
+  }
+
+  updateSubscriptionPaymentAction(
+    id: string,
+    action: 'approve' | 'revoke' | 'reject'
+  ): { deviceHash: string; status: PublicSubscriptionStatus } | null {
+    const row = this.db.prepare('SELECT * FROM subscription_payments WHERE id = ?').get(id);
+    if (!row) return null;
+    const deviceHash = String(row.device_hash);
+    const now = new Date();
+
+    if (action === 'approve') {
+      const currentSub = this.db
+        .prepare('SELECT expires_at FROM device_subscriptions WHERE device_hash = ? AND active = 1 AND expires_at > ?')
+        .get(deviceHash, now.toISOString());
+      const baseMs = currentSub ? new Date(String(currentSub.expires_at)).getTime() : now.getTime();
+      const expiresAt = new Date(baseMs + Number(row.days || 1) * 86400 * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `INSERT INTO device_subscriptions (device_hash, plan_id, plan_label, days, price_bdt, active, started_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(device_hash) DO UPDATE SET
+             plan_id = excluded.plan_id,
+             plan_label = excluded.plan_label,
+             days = excluded.days,
+             price_bdt = excluded.price_bdt,
+             active = 1,
+             started_at = excluded.started_at,
+             expires_at = excluded.expires_at`
+        )
+        .run(
+          deviceHash,
+          String(row.plan_id),
+          String(row.plan_label),
+          Number(row.days || 1),
+          Number(row.price_bdt || 0),
+          now.toISOString(),
+          expiresAt
+        );
+      this.db
+        .prepare("UPDATE subscription_payments SET status = 'active', expires_at = ? WHERE id = ?")
+        .run(expiresAt, id);
+    } else if (action === 'revoke') {
+      this.db.prepare('UPDATE device_subscriptions SET active = 0 WHERE device_hash = ?').run(deviceHash);
+      this.db.prepare("UPDATE subscription_payments SET status = 'revoked' WHERE id = ?").run(id);
+    } else {
+      this.db.prepare("UPDATE subscription_payments SET status = 'rejected' WHERE id = ?").run(id);
+    }
+
+    return { deviceHash, status: this.getSubscriptionStatus(deviceHash) };
+  }
+
+  getSystemCounts() {
+    const dbSizeBytes = fs.existsSync(this.dbPath) ? fs.statSync(this.dbPath).size : 0;
+    return {
+      dbSizeBytes,
+      sessionsTotal: Number(this.db.prepare("SELECT COUNT(DISTINCT COALESCE(NULLIF(device_hash, ''), visitor_hash)) AS c FROM visitor_sessions").get()?.c || 0),
+      conversationsTotal: Number(this.db.prepare('SELECT COUNT(*) AS c FROM conversations').get()?.c || 0),
+      openReports: Number(this.db.prepare("SELECT COUNT(*) AS c FROM reports WHERE status = 'open'").get()?.c || 0),
+      pendingAppeals: Number(this.db.prepare("SELECT COUNT(*) AS c FROM ban_appeals WHERE status = 'pending'").get()?.c || 0),
+      openTickets: Number(this.db.prepare("SELECT COUNT(*) AS c FROM support_tickets WHERE status = 'open'").get()?.c || 0),
+      activeBans: Number(this.db.prepare('SELECT COUNT(*) AS c FROM bans WHERE active = 1').get()?.c || 0),
+      flaggedUsersCount: Number(this.db.prepare("SELECT COUNT(*) AS c FROM flagged_users WHERE status = 'flagged'").get()?.c || 0),
+      activeSubscriptions: Number(this.db.prepare('SELECT COUNT(*) AS c FROM device_subscriptions WHERE active = 1 AND expires_at > ?').get(new Date().toISOString())?.c || 0),
+      pendingSubscriptions: Number(this.db.prepare("SELECT COUNT(*) AS c FROM subscription_payments WHERE status = 'pending'").get()?.c || 0),
+      publishedNotices: Number(this.db.prepare('SELECT COUNT(*) AS c FROM notices WHERE published = 1').get()?.c || 0),
+    };
+  }
+}
+
+export const db = new ZavoraDatabase();
