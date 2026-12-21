@@ -46,7 +46,7 @@ export function BeforeStartView({
 
   return (
     <div className="min-h-[100dvh] zavora-dot-bg flex flex-col">
-      <div className="w-full max-w-lg mx-auto px-4 py-5 flex-1 flex flex-col">
+      <div className="w-full max-w-lg mx-auto px-4 py-5 flex-1 flex flex-col animate-zavora-enter">
         {/* Back + Title */}
         <div className="flex items-center gap-2 mb-4">
           <button

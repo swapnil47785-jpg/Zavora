@@ -44,7 +44,7 @@ export function InterestsModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 p-0 sm:p-4">
-      <div className="w-full sm:max-w-lg max-h-[92dvh] flex flex-col bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden">
+      <div className="w-full sm:max-w-lg max-h-[92dvh] flex flex-col bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden animate-zavora-enter">
         {/* Handle bar */}
         <div className="pt-3 pb-1 flex justify-center sm:hidden shrink-0">
           <div className="w-10 h-1 rounded-full bg-[#CFD8DA] dark:bg-[#2E3D48]" />

@@ -89,7 +89,7 @@ export function HomeView({
 
       {/* Centered Floating Hero Card */}
       <main className="flex-1 flex flex-col items-center justify-center px-4 py-6">
-        <div className="w-full max-w-[390px] bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-[32px] px-7 py-9 shadow-[0_12px_40px_rgba(13,27,33,0.06)] dark:shadow-[0_16px_48px_rgba(0,0,0,0.45)]">
+        <div className="w-full max-w-[390px] bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-[32px] px-7 py-9 shadow-[0_12px_40px_rgba(13,27,33,0.06)] dark:shadow-[0_16px_48px_rgba(0,0,0,0.45)] animate-zavora-enter">
           {/* Original ZAVORA Brand Mark */}
           <div className="mb-3">
             <BrandMark preset={config.logoPreset} logoUrl={config.logoUrl} size={46} />
@@ -108,7 +108,7 @@ export function HomeView({
 
           {/* Real Live Online Counter */}
           <div className="mt-5 flex items-center gap-2 text-sm tabular-nums">
-            <span className="w-2.5 h-2.5 rounded-full bg-[var(--zavora-accent)]" aria-hidden="true" />
+            <span className="w-2.5 h-2.5 rounded-full bg-[var(--zavora-accent)] animate-zavora-breathe" aria-hidden="true" />
             <span className="font-bold text-[#0D1B21] dark:text-[#EDF3F5]">
               {onlineCount.toLocaleString()}
             </span>

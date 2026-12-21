@@ -67,7 +67,7 @@ export function SubscriptionModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-      <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-3xl p-6 shadow-xl">
+      <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-3xl p-6 shadow-xl animate-zavora-enter">
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-2xl bg-[var(--zavora-accent-soft)] text-[var(--zavora-accent)] flex items-center justify-center shrink-0">

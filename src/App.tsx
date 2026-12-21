@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ChevronLeft, ShieldBan, X } from 'lucide-react';
 import { useZavoraSocket } from './lib/useZavoraSocket.js';
+import type { PublicBootstrap } from '../shared/types.js';
 import {
   applyPaletteToDocument,
   loadCachedPalette,
@@ -155,6 +156,7 @@ export default function App() {
       route={route}
       navigate={navigate}
       theme={theme}
+      palette={palette}
       syncPalette={syncPalette}
       toggleTheme={toggleTheme}
       soundEnabled={soundEnabled}
@@ -169,6 +171,7 @@ interface PublicAppShellProps {
   route: string;
   navigate: (next: string) => void;
   theme: 'light' | 'dark';
+  palette: ThemePalette;
   syncPalette: (next: Partial<ThemePalette>, persist?: boolean) => void;
   toggleTheme: () => void;
   soundEnabled: boolean;
@@ -181,6 +184,7 @@ function PublicAppShell({
   route,
   navigate,
   theme,
+  palette,
   syncPalette,
   toggleTheme,
   soundEnabled,
@@ -189,31 +193,57 @@ function PublicAppShell({
   setDismissedPopupIds,
 }: PublicAppShellProps) {
   const socket = useZavoraSocket(soundEnabled);
-  const config = socket.bootstrap?.config;
+  const fallbackConfig: PublicBootstrap['config'] = {
+    siteEnabled: true,
+    chatEnabled: true,
+    matchmakingEnabled: true,
+    maintenanceMode: false,
+    maintenanceMessage: '',
+    siteName: 'ZAVORA',
+    logoPreset: 'aperture',
+    logoUrl: '',
+    defaultTheme: palette.defaultTheme,
+    accentColor: palette.accentColor,
+    accentColorDark: palette.accentColorDark,
+    heroHeadline: 'Talk to one random stranger.',
+    heroSubheadline: 'Text only. No signup.',
+    announcementBanner: '',
+    officialWarning: '',
+    allowRegionMatching: true,
+    allowGenderFilter: true,
+    defaultRegionCode: 'BD',
+    defaultRegionName: 'Bangladesh',
+    maxMessageLength: 0,
+    requireAgeConfirm: true,
+    reportRetentionDays: 90,
+    subscriptionEnabled: false,
+    dailyFreeMessageLimit: 20,
+    subscriptionAutoUnlock: true,
+    bkashNumber: '',
+    bkashInstructions: '',
+    subscriptionPlans: [],
+  };
+  const config = socket.bootstrap?.config || fallbackConfig;
 
   useEffect(() => {
-    if (!config) return;
+    if (!socket.bootstrap?.config) return;
+    const liveCfg = socket.bootstrap.config;
     syncPalette(
       {
-        defaultTheme: config.defaultTheme,
-        accentColor: config.accentColor,
-        accentColorDark: config.accentColorDark,
+        defaultTheme: liveCfg.defaultTheme,
+        accentColor: liveCfg.accentColor,
+        accentColorDark: liveCfg.accentColorDark,
       },
       true
     );
-    document.title = `${config.siteName} — Talk to one random stranger`;
-  }, [config?.accentColor, config?.accentColorDark, config?.defaultTheme, config?.siteName, syncPalette]);
-
-  if (socket.loading || !config) {
-    return (
-      <div className="min-h-[100dvh] zavora-dot-bg flex items-center justify-center">
-        <div className="flex flex-col items-center gap-3">
-          <BrandMark size={38} />
-          <p className="text-sm text-[#53646B] dark:text-[#8B9FA9]">Connecting...</p>
-        </div>
-      </div>
-    );
-  }
+    document.title = `${liveCfg.siteName} — Talk to one random stranger`;
+  }, [
+    socket.bootstrap?.config?.accentColor,
+    socket.bootstrap?.config?.accentColorDark,
+    socket.bootstrap?.config?.defaultTheme,
+    socket.bootstrap?.config?.siteName,
+    syncPalette,
+  ]);
 
   // Maintenance / Website Disabled Mode
   if (config.maintenanceMode || !config.siteEnabled) {

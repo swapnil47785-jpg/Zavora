@@ -593,7 +593,7 @@ export function ChatView({
                 return (
                   <div
                     key={msg.id}
-                    className={`group flex flex-col ${isSelf ? 'items-end' : 'items-start'}`}
+                    className={`group flex flex-col animate-zavora-pop ${isSelf ? 'items-end' : 'items-start'}`}
                   >
                     <div
                       className={`flex items-end gap-1.5 max-w-[85%] sm:max-w-[72%] ${

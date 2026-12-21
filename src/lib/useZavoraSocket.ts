@@ -43,7 +43,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
   const [bootstrap, setBootstrap] = useState<PublicBootstrap | null>(null);
   const [loading, setLoading] = useState(true);
   const [wsConnected, setWsConnected] = useState(false);
-  const [onlineCount, setOnlineCount] = useState(0);
+  const [onlineCount, setOnlineCount] = useState(1);
   const [strangersOnlineCount, setStrangersOnlineCount] = useState(0);
   const [activeConversations, setActiveConversations] = useState(0);
   const [waitingCount, setWaitingCount] = useState(0);

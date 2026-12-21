@@ -73,12 +73,115 @@
   }
 }
 
+@keyframes zavora-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes zavora-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes zavora-ripple-expand {
+  from {
+    transform: scale(0);
+    opacity: 0.42;
+  }
+  to {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+@keyframes zavora-btn-bounce {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(0.94);
+  }
+  75% {
+    transform: scale(1.02);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
 .animate-zavora-breathe {
   animation: zavora-breathe 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
+.animate-zavora-enter {
+  animation: zavora-fade-up 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-zavora-pop {
+  animation: zavora-pop-in 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Smooth tactile click animation on every button across the app */
+button,
+[role="button"] {
+  transition:
+    transform 0.16s cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.18s ease,
+    opacity 0.18s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:not(:disabled):active,
+[role="button"]:active {
+  transform: scale(0.94);
+}
+
+button.zavora-clicked,
+[role="button"].zavora-clicked {
+  animation: zavora-btn-bounce 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.zavora-ripple-host {
+  position: fixed;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 9999;
+}
+
+.zavora-ripple-circle {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  transform: scale(0);
+  animation: zavora-ripple-expand 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-zavora-breathe {
+  .animate-zavora-breathe,
+  .animate-zavora-enter,
+  .animate-zavora-pop,
+  button.zavora-clicked,
+  [role="button"].zavora-clicked,
+  .zavora-ripple-circle {
     animation: none;
+  }
+  button:not(:disabled):active,
+  [role="button"]:active {
+    transform: none;
   }
 }
