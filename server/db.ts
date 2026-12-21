@@ -66,7 +66,7 @@ const DEFAULT_CONFIG: SiteConfig = {
   reportRetentionDays: 90,
   autoBanEnabled: true,
   autoBanPermanent: true,
-  autoBanWarningThreshold: 3,
+  autoBanWarningThreshold: 2,
   subscriptionEnabled: false,
   dailyFreeMessageLimit: 20,
   subscriptionAutoUnlock: true,
@@ -446,8 +446,34 @@ class ZavoraDatabase {
         .run(new Date().toISOString());
     }
 
-    // Reset stale online flags on server boot
+    const migrationV7 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 7')
+      .get();
+    if (!migrationV7) {
+      const cfgRow = this.db.prepare('SELECT config_json FROM site_config WHERE id = 1').get();
+      if (cfgRow && typeof cfgRow.config_json === 'string') {
+        try {
+          const parsed = JSON.parse(cfgRow.config_json) as Partial<SiteConfig>;
+          if (typeof parsed.autoBanWarningThreshold !== 'number' || parsed.autoBanWarningThreshold >= 3) {
+            parsed.autoBanWarningThreshold = 2;
+          }
+          parsed.autoBanEnabled = true;
+          parsed.autoBanPermanent = true;
+          this.db
+            .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
+            .run(JSON.stringify(parsed), new Date().toISOString());
+        } catch {
+          // ignore malformed config
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?)')
+        .run(new Date().toISOString());
+    }
+
+    // Reset stale online flags on server boot and run retention cleanup
     this.db.prepare('UPDATE visitor_sessions SET is_online = 0').run();
+    this.runRetentionCleanup();
   }
 
   getConfig(): SiteConfig {
@@ -1586,6 +1612,18 @@ class ZavoraDatabase {
     this.db
       .prepare("UPDATE subscription_payments SET status = 'expired' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?")
       .run(now);
+    // Auto-delete AI Help Center conversations older than 24 hours
+    this.purgeExpiredAiHelpChats();
+  }
+
+  private purgeExpiredAiHelpChats() {
+    const cutoff24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    this.db
+      .prepare(
+        'DELETE FROM ai_help_messages WHERE chat_id IN (SELECT id FROM ai_help_sessions WHERE updated_at <= ?)'
+      )
+      .run(cutoff24h);
+    this.db.prepare('DELETE FROM ai_help_sessions WHERE updated_at <= ?').run(cutoff24h);
   }
 
   private getTodayDateKey(): string {
@@ -1802,6 +1840,7 @@ class ZavoraDatabase {
   }
 
   getSystemCounts() {
+    this.purgeExpiredAiHelpChats();
     const dbSizeBytes = fs.existsSync(this.dbPath) ? fs.statSync(this.dbPath).size : 0;
     return {
       dbSizeBytes,
@@ -1860,6 +1899,7 @@ class ZavoraDatabase {
     countryName: string;
     forceNew?: boolean;
   }): AiHelpSessionDetail {
+    this.purgeExpiredAiHelpChats();
     const now = new Date().toISOString();
     let row = !params.forceNew
       ? (this.db
@@ -1941,6 +1981,7 @@ class ZavoraDatabase {
   }
 
   getAiHelpSessionsForAdmin(filter = 'all'): AiHelpSessionSummary[] {
+    this.purgeExpiredAiHelpChats();
     let sql = 'SELECT * FROM ai_help_sessions';
     const args: unknown[] = [];
     if (filter === 'needs_permission') {
@@ -1956,6 +1997,7 @@ class ZavoraDatabase {
   }
 
   getAiHelpSessionDetailForAdmin(chatId: string): AiHelpSessionDetail | null {
+    this.purgeExpiredAiHelpChats();
     const row = this.db
       .prepare('SELECT * FROM ai_help_sessions WHERE id = ?')
       .get(chatId) as Record<string, unknown> | undefined;
@@ -1965,6 +2007,22 @@ class ZavoraDatabase {
       ...summary,
       messages: this.getAiHelpMessages(summary.id),
     };
+  }
+
+  deleteAiHelpSession(chatId: string): boolean {
+    const existing = this.db.prepare('SELECT id FROM ai_help_sessions WHERE id = ?').get(chatId);
+    if (!existing) return false;
+    this.db.prepare('DELETE FROM ai_help_messages WHERE chat_id = ?').run(chatId);
+    this.db.prepare('DELETE FROM ai_help_sessions WHERE id = ?').run(chatId);
+    return true;
+  }
+
+  clearAllAiHelpSessions(): number {
+    const countRow = this.db.prepare('SELECT COUNT(*) AS c FROM ai_help_sessions').get();
+    const deleted = Number(countRow?.c || 0);
+    this.db.prepare('DELETE FROM ai_help_messages').run();
+    this.db.prepare('DELETE FROM ai_help_sessions').run();
+    return deleted;
   }
 
   decideAiHelpPermission(params: {

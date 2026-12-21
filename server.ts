@@ -1238,6 +1238,23 @@ app.post('/api/admin/ai-help/:id/decision', requireAdmin, (req: AdminAuthedReque
   res.json({ session: updated });
 });
 
+app.delete('/api/admin/ai-help/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const deleted = db.deleteAiHelpSession(id);
+  if (!deleted) {
+    res.status(404).json({ error: 'Conversation not found.' });
+    return;
+  }
+  db.logAudit(req.admin!.username, 'ai_help.deleted', 'ai_help_session', id, '');
+  res.json({ ok: true });
+});
+
+app.delete('/api/admin/ai-help', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const deleted = db.clearAllAiHelpSessions();
+  db.logAudit(req.admin!.username, 'ai_help.cleared_all', 'ai_help_session', 'all', `Deleted ${deleted}`);
+  res.json({ ok: true, deleted });
+});
+
 app.post('/api/admin/ai/avatar', requireAdmin, (req: AdminAuthedRequest, res) => {
   const raw = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
   if (!raw.trim()) {

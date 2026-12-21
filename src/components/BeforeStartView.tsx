@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronLeft, Sparkles } from 'lucide-react';
+import { ChevronLeft, HelpCircle, Sparkles } from 'lucide-react';
 import type {
   ChatLanguage,
   GenderSelf,
@@ -48,18 +48,28 @@ export function BeforeStartView({
     <div className="min-h-[100dvh] zavora-dot-bg flex flex-col">
       <div className="w-full max-w-lg mx-auto px-4 py-5 flex-1 flex flex-col animate-zavora-enter">
         {/* Back + Title */}
-        <div className="flex items-center gap-2 mb-4">
+        <div className="flex items-center justify-between gap-2 mb-4">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Go back"
+              className="w-9 h-9 rounded-full hover:bg-white/80 dark:hover:bg-[#121A21] text-[#0D1B21] dark:text-[#EDF3F5] inline-flex items-center justify-center transition-colors shrink-0"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+            <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.02em] text-[#0D1B21] dark:text-[#EDF3F5] truncate">
+              Before you start
+            </h1>
+          </div>
           <button
             type="button"
-            onClick={onBack}
-            aria-label="Go back"
-            className="w-9 h-9 rounded-full hover:bg-white/80 dark:hover:bg-[#121A21] text-[#0D1B21] dark:text-[#EDF3F5] inline-flex items-center justify-center transition-colors"
+            onClick={() => onNavigate('/help')}
+            className="h-9 px-3 rounded-full bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] text-xs font-medium text-[#0D1B21] dark:text-[#EDF3F5] hover:border-[var(--zavora-accent)] inline-flex items-center gap-1.5 shrink-0"
           >
-            <ChevronLeft className="w-5 h-5" />
+            <HelpCircle className="w-3.5 h-3.5 text-[var(--zavora-accent)]" />
+            Help
           </button>
-          <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-[-0.02em] text-[#0D1B21] dark:text-[#EDF3F5]">
-            Before you start
-          </h1>
         </div>
 
         {/* Rules Card */}

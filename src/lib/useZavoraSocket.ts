@@ -76,6 +76,12 @@ export function useZavoraSocket(soundEnabled: boolean) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [statusNotice, setStatusNotice] = useState<string>('');
   const [waitingSeconds, setWaitingSeconds] = useState(0);
+  const [chatWarning, setChatWarning] = useState<{
+    warnings: number;
+    threshold: number;
+    message: string;
+    reason?: string;
+  } | null>(null);
 
   const [preferences, setPreferences] = useState<MatchPreferences>(() => {
     try {
@@ -258,6 +264,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
           setPartnerTyping(false);
           setPartnerReconnecting(false);
           setStatusNotice('');
+          setChatWarning(null);
           setMessages([
             {
               id: `sys_match_${Date.now()}`,
@@ -390,11 +397,39 @@ export function useZavoraSocket(soundEnabled: boolean) {
           break;
         }
 
+        case 'chat:warning': {
+          setChatWarning({
+            warnings: Number(data.warnings || 1),
+            threshold: Number(data.threshold || 2),
+            reason: typeof data.reason === 'string' ? data.reason : undefined,
+            message: String(
+              data.message ||
+                'Warning: Bad or prohibited messages are not allowed. One more violation will permanently ban this device from the website.'
+            ),
+          });
+          break;
+        }
+
         case 'chat:partner_left': {
+          pendingMessagesRef.current = [];
           setPhase('partner_left');
+          setPartner(null);
           setPartnerTyping(false);
           setPartnerReconnecting(false);
-          appendSystemMessage(String(data.reason || 'Stranger left the conversation.'));
+          setChatWarning(null);
+          const leaveReason = String(
+            data.reason || 'Stranger left. Previous chat was automatically deleted.'
+          );
+          setStatusNotice(leaveReason);
+          setMessages([
+            {
+              id: `sys_left_${Date.now()}`,
+              sender: 'system',
+              body: leaveReason,
+              createdAt: Date.now(),
+              reactions: {},
+            },
+          ]);
           if (soundRef.current) playSoftTone('leave');
           break;
         }
@@ -421,7 +456,11 @@ export function useZavoraSocket(soundEnabled: boolean) {
         }
 
         case 'session:banned': {
+          pendingQueuePrefsRef.current = null;
+          pendingMessagesRef.current = [];
           setBan((data.ban as ActiveBanInfo) || null);
+          setChatWarning(null);
+          setMessages([]);
           setPhase('banned');
           setPartner(null);
           break;
@@ -550,6 +589,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
     setPartnerTyping(false);
     setPartnerReconnecting(false);
     setStatusNotice('');
+    setChatWarning(null);
     setPhase('searching');
     const ok = sendRaw({ type: 'chat:next', preferences });
     if (ok) {
@@ -565,10 +605,18 @@ export function useZavoraSocket(soundEnabled: boolean) {
     pendingQueuePrefsRef.current = null;
     pendingMessagesRef.current = [];
     sendRaw({ type: 'chat:leave' });
+    setMessages([]);
+    setPartner(null);
     setPhase('ended');
     setPartnerTyping(false);
     setPartnerReconnecting(false);
+    setChatWarning(null);
+    setStatusNotice('Chat ended and automatically deleted.');
   }, [sendRaw]);
+
+  const dismissWarning = useCallback(() => {
+    setChatWarning(null);
+  }, []);
 
   const sendMessage = useCallback(
     (body: string, replyTo?: { id: string; snippet: string; sender: 'self' | 'stranger' } | null) => {
@@ -700,6 +748,8 @@ export function useZavoraSocket(soundEnabled: boolean) {
     statusNotice,
     setStatusNotice,
     waitingSeconds,
+    chatWarning,
+    dismissWarning,
     preferences,
     setPreferences,
     startMatching,

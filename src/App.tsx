@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ShieldBan, X } from 'lucide-react';
 import { useZavoraSocket } from './lib/useZavoraSocket.js';
 import type { PublicBootstrap } from '../shared/types.js';
@@ -255,6 +255,22 @@ function PublicAppShell({
     syncPalette,
   ]);
 
+  const pathOnly = route.split('?')[0];
+  const isAppealRoute = pathOnly === '/rules' && route.includes('appeal=');
+  const prevPathRef = useRef(pathOnly);
+
+  useEffect(() => {
+    const prevPath = prevPathRef.current;
+    prevPathRef.current = pathOnly;
+    if (prevPath === '/chat' && pathOnly !== '/chat') {
+      if (socket.phase === 'connected') {
+        socket.endChat();
+      } else if (socket.phase === 'searching') {
+        socket.cancelSearch();
+      }
+    }
+  }, [pathOnly, socket.phase, socket.endChat, socket.cancelSearch]);
+
   // Maintenance / Website Disabled Mode
   if (config.maintenanceMode || !config.siteEnabled) {
     return (
@@ -273,9 +289,6 @@ function PublicAppShell({
       </div>
     );
   }
-
-  const pathOnly = route.split('?')[0];
-  const isAppealRoute = pathOnly === '/rules' && route.includes('appeal=');
 
   // Full-website device ban lockout
   if (socket.ban && !isAppealRoute) {
@@ -416,6 +429,8 @@ function PublicAppShell({
         messages={socket.messages}
         statusNotice={socket.statusNotice}
         waitingSeconds={socket.waitingSeconds}
+        chatWarning={socket.chatWarning}
+        onDismissWarning={socket.dismissWarning}
         ban={socket.ban}
         preferences={socket.preferences}
         notices={socket.notices}

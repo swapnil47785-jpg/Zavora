@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   Bookmark,
   Check,
@@ -7,6 +8,7 @@ import {
   Copy,
   Crown,
   Flag,
+  HelpCircle,
   Loader2,
   LogOut,
   Moon,
@@ -44,6 +46,13 @@ interface ChatViewProps {
   messages: ChatMessage[];
   statusNotice: string;
   waitingSeconds: number;
+  chatWarning?: {
+    warnings: number;
+    threshold: number;
+    message: string;
+    reason?: string;
+  } | null;
+  onDismissWarning?: () => void;
   ban: ActiveBanInfo | null;
   preferences: MatchPreferences;
   notices: NoticeItem[];
@@ -116,6 +125,8 @@ export function ChatView({
   messages,
   statusNotice,
   waitingSeconds,
+  chatWarning,
+  onDismissWarning,
   ban,
   preferences,
   notices,
@@ -389,7 +400,10 @@ export function ChatView({
                 <button
                   type="button"
                   onClick={() => {
-                    if (phase === 'connected') onEndChat();
+                    if (phase === 'searching') onCancelSearch();
+                    else if (phase === 'connected' || phase === 'partner_left' || phase === 'ended') {
+                      onEndChat();
+                    }
                     setShowMenu(false);
                     onNavigate('/');
                   }}
@@ -397,6 +411,17 @@ export function ChatView({
                 >
                   <LogOut className="w-4 h-4 text-[#53646B] dark:text-[#8B9FA9]" />
                   Back to home
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
+                    onNavigate('/help');
+                  }}
+                  className="w-full px-4 py-2.5 text-left text-sm text-[#0D1B21] dark:text-[#EDF3F5] hover:bg-[#F3F6F6] dark:hover:bg-[#18222B] flex items-center gap-3"
+                >
+                  <HelpCircle className="w-4 h-4 text-[var(--zavora-accent)]" />
+                  Help Center
                 </button>
 
                 {phase === 'connected' || phase === 'partner_left' || phase === 'ended' ? (
@@ -970,6 +995,38 @@ export function ChatView({
                 Submit report
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Centered Policy Warning Modal */}
+      {chatWarning && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="max-w-sm w-full bg-white dark:bg-[#121A21] border border-[#F59E0B]/40 rounded-3xl p-6 text-center shadow-2xl animate-zavora-pop">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-[#FEF3C7] dark:bg-[#3A2B0D] border border-[#F59E0B]/30 flex items-center justify-center mb-3.5">
+              <AlertTriangle className="w-6 h-6 text-[#D97706] dark:text-[#FBBF24]" />
+            </div>
+            <p className="font-mono-data text-[11px] font-semibold uppercase tracking-wide text-[#B45309] dark:text-[#FCD34D]">
+              Warning {chatWarning.warnings}/{chatWarning.threshold}
+            </p>
+            <h3 className="mt-1 font-display text-lg font-semibold text-[#0D1B21] dark:text-[#EDF3F5]">
+              Prohibited message blocked
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-[#53646B] dark:text-[#8B9FA9]">
+              {chatWarning.message}
+            </p>
+            {chatWarning.reason && (
+              <p className="mt-2.5 px-3 py-2 rounded-xl bg-[#FFFBEB] dark:bg-[#2C220D] border border-[#F59E0B]/25 text-xs text-[#92400E] dark:text-[#FCD34D]">
+                {chatWarning.reason}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => onDismissWarning?.()}
+              className="mt-5 w-full h-10 rounded-full bg-[#C4322B] hover:opacity-90 text-white text-sm font-semibold transition-opacity"
+            >
+              I understand
+            </button>
           </div>
         </div>
       )}

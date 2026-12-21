@@ -74,6 +74,9 @@ export function AdminAiHelpTab({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [replyNote, setReplyNote] = useState('');
   const [deciding, setDeciding] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -242,13 +245,60 @@ export function AdminAiHelpTab({
     }
   };
 
+  const handleDeleteSession = async (chatId: string) => {
+    setDeleting(true);
+    try {
+      const res = await authFetch(`/api/admin/ai-help/${encodeURIComponent(chatId)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        showToast('err', d.error || 'Could not delete conversation.');
+        return;
+      }
+      setConfirmDeleteId(null);
+      if (selectedId === chatId) {
+        setSelectedId(null);
+        setActiveDetail(null);
+      }
+      await loadList();
+      showToast('ok', 'Conversation deleted.');
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : 'Failed to delete conversation.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleClearAll = async () => {
+    setDeleting(true);
+    try {
+      const res = await authFetch('/api/admin/ai-help', { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast('err', data.error || 'Could not clear conversations.');
+        return;
+      }
+      setConfirmClearAll(false);
+      setConfirmDeleteId(null);
+      setSelectedId(null);
+      setActiveDetail(null);
+      await loadList();
+      showToast('ok', `Deleted ${Number(data.deleted || 0)} conversation(s).`);
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : 'Failed to clear conversations.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-semibold">AI Help Center &amp; Permissions</h1>
           <p className="text-xs text-[#556070] dark:text-[#8FA0B2]">
-            Customize the Help Center Gemini assistant, upload its profile photo from your gallery, and review user permission requests.
+            Customize the Help Center Gemini assistant, upload its profile photo, and review user messages. Chats auto-delete after 24 hours.
           </p>
         </div>
         <button
@@ -270,9 +320,9 @@ export function AdminAiHelpTab({
               <p className="text-sm font-semibold">{aiName || 'ZAVORA Assistant'}</p>
               <p className="text-xs text-[#556070] dark:text-[#8FA0B2]">
                 {geminiConfigured === false
-                  ? 'Server GEMINI_API_KEY not set yet — add it in your host environment variables.'
+                  ? 'Gemini is not active yet: set GEMINI_API_KEY in your host server Environment (e.g. Render → Environment, or Settings > Secrets) and redeploy.'
                   : geminiConfigured === true
-                  ? 'Gemini AI service is connected on the server.'
+                  ? 'Gemini AI service is connected via server environment.'
                   : 'Checking Gemini service status...'}
               </p>
             </div>
@@ -379,29 +429,67 @@ export function AdminAiHelpTab({
       {/* Saved AI Conversations & Permission Queue */}
       <div className="bg-white dark:bg-[#131A22] border border-[#E2E6EC] dark:border-[#232E3B] rounded-xl overflow-hidden">
         <div className="px-4 py-3 border-b border-[#E2E6EC] dark:border-[#232E3B] flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-display text-base font-semibold">Saved User Help Chats</h2>
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EFF2F5] dark:bg-[#1A232E] rounded-lg">
-            {(
-              [
-                ['all', 'All'],
-                ['needs_permission', 'Needs permission'],
-                ['active', 'Active'],
-                ['resolved', 'Resolved'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setFilter(key)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-                  filter === key
-                    ? 'bg-white dark:bg-[#131A22] text-[#0E131A] dark:text-[#F1F5F8] shadow-xs'
-                    : 'text-[#556070] dark:text-[#8FA0B2]'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+          <div>
+            <h2 className="font-display text-base font-semibold">Saved User Help Chats</h2>
+            <p className="text-[11px] text-[#556070] dark:text-[#8FA0B2]">
+              Auto-deletes after 24 hours · delete any chat anytime
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#EFF2F5] dark:bg-[#1A232E] rounded-lg">
+              {(
+                [
+                  ['all', 'All'],
+                  ['needs_permission', 'Needs permission'],
+                  ['active', 'Active'],
+                  ['resolved', 'Resolved'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setFilter(key)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                    filter === key
+                      ? 'bg-white dark:bg-[#131A22] text-[#0E131A] dark:text-[#F1F5F8] shadow-xs'
+                      : 'text-[#556070] dark:text-[#8FA0B2]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {sessions.length > 0 && (
+              confirmClearAll ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={handleClearAll}
+                    className="h-8 px-2.5 rounded-lg bg-[#C4322B] text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    {deleting ? 'Clearing...' : 'Confirm clear'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => setConfirmClearAll(false)}
+                    className="h-8 px-2.5 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] text-xs font-medium"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAll(true)}
+                  className="h-8 px-2.5 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] text-xs font-medium text-[#C4322B] hover:bg-[#FEF2F2] dark:hover:bg-[#2C1618] inline-flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Clear all
+                </button>
+              )
+            )}
           </div>
         </div>
 
@@ -483,9 +571,40 @@ export function AdminAiHelpTab({
                     <span className="font-mono-data text-xs font-semibold">
                       Device {activeDetail.deviceShort} · {activeDetail.countryName}
                     </span>
-                    <span className="text-xs text-[#556070] dark:text-[#8FA0B2]">
-                      Status: <strong className="text-[#0E131A] dark:text-[#F1F5F8]">{activeDetail.status}</strong>
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs text-[#556070] dark:text-[#8FA0B2]">
+                        Status: <strong className="text-[#0E131A] dark:text-[#F1F5F8]">{activeDetail.status}</strong>
+                      </span>
+                      {confirmDeleteId === activeDetail.id ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={deleting}
+                            onClick={() => handleDeleteSession(activeDetail.id)}
+                            className="h-7 px-2.5 rounded-md bg-[#C4322B] text-white text-[11px] font-semibold disabled:opacity-50"
+                          >
+                            {deleting ? 'Deleting...' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deleting}
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="h-7 px-2 rounded-md border border-[#E2E6EC] dark:border-[#232E3B] text-[11px]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(activeDetail.id)}
+                          className="h-7 px-2.5 rounded-md border border-[#E2E6EC] dark:border-[#232E3B] text-[11px] font-medium text-[#C4322B] hover:bg-[#FEF2F2] dark:hover:bg-[#2C1618] inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Delete
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {activeDetail.permissionRequest && (
                     <div className="px-3 py-2 rounded-lg bg-[#FFFBEB] dark:bg-[#2C220D] border border-[#F59E0B]/30 text-xs text-[#92400E] dark:text-[#FCD34D] flex items-start gap-2">

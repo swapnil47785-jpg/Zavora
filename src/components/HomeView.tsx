@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { ArrowRight, Check, Crown, Lock, Moon, Sun, Users } from 'lucide-react';
+import { ArrowRight, Check, Crown, HelpCircle, Lock, Moon, Sun, Users } from 'lucide-react';
 import type { MatchPreferences, NoticeItem, PublicBootstrap, PublicSubscriptionStatus } from '../../shared/types.js';
 import { BrandMark } from './BrandMark.js';
 import { InterestsModal } from './InterestsModal.js';
 import { SubscriptionModal } from './SubscriptionModal.js';
+import { AiAvatar } from './HelpCenterAiChat.js';
 
 interface HomeViewProps {
   config: PublicBootstrap['config'];
@@ -52,7 +53,25 @@ export function HomeView({
       )}
 
       {/* Top minimal utility icons matching reference rhythm */}
-      <div className="w-full max-w-md mx-auto px-5 pt-4 flex items-center justify-end gap-2">
+      <div className="w-full max-w-md mx-auto px-5 pt-4 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => onNavigate('/help')}
+          aria-label="Open Help Center"
+          title="Help Center"
+          className="h-9 pl-1.5 pr-3 rounded-full bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] text-[#0D1B21] dark:text-[#EDF3F5] hover:border-[var(--zavora-accent)] text-xs font-medium inline-flex items-center gap-1.5 transition-colors shadow-2xs"
+        >
+          {config.aiHelpEnabled && config.aiAssistantAvatar ? (
+            <AiAvatar src={config.aiAssistantAvatar} name={config.aiAssistantName || 'Help'} size={24} />
+          ) : (
+            <span className="w-6 h-6 rounded-full bg-[var(--zavora-accent-soft)] text-[var(--zavora-accent)] inline-flex items-center justify-center">
+              <HelpCircle className="w-3.5 h-3.5" />
+            </span>
+          )}
+          <span>Help</span>
+        </button>
+
+        <div className="flex items-center gap-1.5">
         {config.subscriptionEnabled && (
           <button
             type="button"
@@ -85,6 +104,7 @@ export function HomeView({
         >
           {theme === 'dark' ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
         </button>
+        </div>
       </div>
 
       {/* Centered Floating Hero Card */}

@@ -1116,7 +1116,20 @@ export class RealtimeEngine {
         warnings: violationCount,
       });
 
-      const threshold = Math.max(1, config.autoBanWarningThreshold || 3);
+      const threshold = Math.max(1, config.autoBanWarningThreshold || 2);
+      if (shouldFlag && violationCount < threshold) {
+        const remaining = threshold - violationCount;
+        this.send(client.ws, {
+          type: 'chat:warning',
+          warnings: violationCount,
+          threshold,
+          reason: filter.reason || 'Sending prohibited or abusive messages is not allowed.',
+          message:
+            remaining === 1
+              ? 'Warning: Bad or prohibited messages are not allowed here. One more violation will permanently ban this device from the website.'
+              : `Warning (${violationCount}/${threshold}): Bad or prohibited messages are not allowed. Further violations will permanently ban this device.`,
+        });
+      }
       if (shouldFlag && config.autoBanEnabled && violationCount >= threshold) {
         const banType = config.autoBanPermanent ? 'permanent' : 'temporary';
         const ban = db.createBan({
