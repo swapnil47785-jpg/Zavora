@@ -228,6 +228,10 @@ export class RealtimeEngine {
       bkashNumber: config.bkashNumber,
       bkashInstructions: config.bkashInstructions,
       subscriptionPlans: config.subscriptionPlans,
+      aiHelpEnabled: config.aiHelpEnabled,
+      aiAssistantName: config.aiAssistantName,
+      aiAssistantAvatar: config.aiAssistantAvatar,
+      aiAssistantGreeting: config.aiAssistantGreeting,
     };
 
     for (const c of this.clients.values()) {
@@ -1169,29 +1173,11 @@ export class RealtimeEngine {
       conv.messages.splice(0, conv.messages.length - 50);
     }
 
-    db.recordMessageEvent(conv.id, client.sessionId, partnerId, false);
-    if (config.subscriptionEnabled) {
-      const subBefore = db.getSubscriptionStatus(client.deviceHash);
-      if (!subBefore.active) {
-        db.incrementDailyMessageCount(client.deviceHash);
-        this.send(client.ws, {
-          type: 'subscription:update',
-          subscription: db.getSubscriptionStatus(client.deviceHash),
-        });
-      }
-    }
-
     const partner = this.clients.get(partnerId);
     const delivered = Boolean(partner && partner.connected && partner.ws.readyState === WebSocket.OPEN);
 
-    this.send(client.ws, {
-      type: 'chat:ack',
-      clientId,
-      id: messageId,
-      createdAt,
-      status: delivered ? 'delivered' : 'sent',
-    });
-
+    // Relay live message & ack immediately BEFORE database analytics writes
+    // so a transient SQLite lock can never block user-to-user chat delivery.
     if (partner && delivered) {
       this.send(partner.ws, {
         type: 'chat:message',
@@ -1206,6 +1192,34 @@ export class RealtimeEngine {
             }
           : null,
       });
+    }
+
+    this.send(client.ws, {
+      type: 'chat:ack',
+      clientId,
+      id: messageId,
+      createdAt,
+      status: delivered ? 'delivered' : 'sent',
+    });
+
+    try {
+      db.recordMessageEvent(conv.id, client.sessionId, partnerId, false);
+    } catch {
+      // ignore analytics write error so live chat stays uninterrupted
+    }
+    if (config.subscriptionEnabled) {
+      try {
+        const subBefore = db.getSubscriptionStatus(client.deviceHash);
+        if (!subBefore.active) {
+          db.incrementDailyMessageCount(client.deviceHash);
+          this.send(client.ws, {
+            type: 'subscription:update',
+            subscription: db.getSubscriptionStatus(client.deviceHash),
+          });
+        }
+      } catch {
+        // ignore transient subscription counter write error
+      }
     }
   }
 

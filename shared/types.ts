@@ -43,6 +43,11 @@ export interface SiteConfig {
   bkashNumber: string;
   bkashInstructions: string;
   subscriptionPlans: SubscriptionPlan[];
+  aiHelpEnabled: boolean;
+  aiAssistantName: string;
+  aiAssistantAvatar: string;
+  aiAssistantGreeting: string;
+  aiAssistantInstructions: string;
 }
 
 export interface SubscriptionPlan {
@@ -107,6 +112,10 @@ export interface PublicBootstrap {
     | 'bkashNumber'
     | 'bkashInstructions'
     | 'subscriptionPlans'
+    | 'aiHelpEnabled'
+    | 'aiAssistantName'
+    | 'aiAssistantAvatar'
+    | 'aiAssistantGreeting'
   >;
   visitorCountryCode: string;
   visitorCountryName: string;
@@ -287,4 +296,33 @@ export interface AdminSubscriptionPayment {
   status: 'active' | 'pending' | 'expired' | 'revoked' | 'rejected';
   createdAt: string;
   expiresAt: string | null;
+}
+
+export interface AiHelpMessage {
+  id: string;
+  chatId: string;
+  role: 'user' | 'assistant' | 'admin';
+  body: string;
+  createdAt: string;
+}
+
+export interface AiHelpSessionSummary {
+  id: string;
+  sessionId: string;
+  sessionShort: string;
+  deviceShort: string;
+  countryName: string;
+  status: 'active' | 'needs_permission' | 'resolved';
+  needsPermission: boolean;
+  permissionRequest: string;
+  adminDecision: 'pending' | 'approved' | 'rejected' | null;
+  adminNote: string;
+  messageCount: number;
+  lastMessage: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiHelpSessionDetail extends AiHelpSessionSummary {
+  messages: AiHelpMessage[];
 }

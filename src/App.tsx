@@ -227,6 +227,11 @@ function PublicAppShell({
     bkashNumber: '',
     bkashInstructions: '',
     subscriptionPlans: [],
+    aiHelpEnabled: true,
+    aiAssistantName: 'ZAVORA Assistant',
+    aiAssistantAvatar: '',
+    aiAssistantGreeting:
+      'Hello! I am your Help Center assistant. Ask me anything about chatting, safety, or subscriptions — and if you need admin action, I can forward your request for admin approval.',
   };
   const config = socket.bootstrap?.config || fallbackConfig;
 

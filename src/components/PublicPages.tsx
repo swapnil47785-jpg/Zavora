@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import type { NoticeItem, PublicBootstrap } from '../../shared/types.js';
+import { HelpCenterAiChat } from './HelpCenterAiChat.js';
 
 interface PublicPageProps {
   route: string;
@@ -371,6 +372,8 @@ export function PublicPages({ route, config, notices, onNavigate }: PublicPagePr
         <p className="mt-2.5 text-sm sm:text-base text-[#556070] dark:text-[#8FA0B2]">
           Answers about anonymous matching, automated filters, and platform safety.
         </p>
+
+        <HelpCenterAiChat config={config} />
 
         <div className="mt-10 divide-y divide-[#E2E6EC] dark:divide-[#232E3B] border-y border-[#E2E6EC] dark:border-[#232E3B]">
           {FAQS.map((item, idx) => {

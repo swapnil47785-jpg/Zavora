@@ -7,6 +7,7 @@ import { createServer as createViteServer } from 'vite';
 import type { AdminStatsSummary, NoticeItem, SiteConfig } from './shared/types.js';
 import { db } from './server/db.js';
 import { RealtimeEngine } from './server/realtime.js';
+import { generateHelpAssistantReply, isGeminiConfigured } from './server/ai.js';
 import {
   checkRateLimit,
   extractClientIp,
@@ -39,7 +40,7 @@ if (process.env.TRUST_PROXY !== 'false') {
   app.set('trust proxy', 1);
 }
 
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '2mb' }));
 
 // Baseline security headers + optional CORS allowlist for split frontend/backend hosting
 app.use((req, res, next) => {
@@ -108,6 +109,10 @@ function publicConfigView(config: SiteConfig) {
     bkashNumber: config.bkashNumber,
     bkashInstructions: config.bkashInstructions,
     subscriptionPlans: config.subscriptionPlans,
+    aiHelpEnabled: config.aiHelpEnabled,
+    aiAssistantName: config.aiAssistantName,
+    aiAssistantAvatar: config.aiAssistantAvatar,
+    aiAssistantGreeting: config.aiAssistantGreeting,
   };
 }
 
@@ -133,6 +138,44 @@ app.get('/api/public/theme', (_req, res) => {
   });
 });
 
+function ensureDeviceCookie(req: Request, res: Response, fallbackBodyKey = ''): { deviceKey: string; deviceHash: string } {
+  const cookieDevice = parseCookieValue(req.headers.cookie, 'zavora_did') || '';
+  const hasValidCookie = /^[a-zA-Z0-9_-]{16,96}$/.test(cookieDevice);
+  const deviceKey = hasValidCookie
+    ? cookieDevice
+    : /^[a-zA-Z0-9_-]{16,96}$/.test(fallbackBodyKey)
+      ? fallbackBodyKey
+      : generateToken(24);
+  const deviceHash = hashIdentifier(`dev:${deviceKey}`);
+
+  if (!hasValidCookie) {
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const cookieParts = [
+      `zavora_did=${encodeURIComponent(deviceKey)}`,
+      'Path=/',
+      'HttpOnly',
+      `Max-Age=${365 * 86400}`,
+      isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    ];
+    if (isHttps) {
+      cookieParts.push('Secure', 'Partitioned');
+    }
+    res.setHeader('Set-Cookie', cookieParts.join('; '));
+  }
+  return { deviceKey, deviceHash };
+}
+
+function injectInitialPresence(html: string, req: Request, res: Response): string {
+  const { deviceHash } = ensureDeviceCookie(req, res);
+  const counts = realtime.getLiveCountsIncludingDevice(deviceHash);
+  const online = Math.max(1, Number(counts.onlineCount || 1));
+  const script = `<script>window.__ZAVORA_INITIAL_ONLINE__=${online};</script>`;
+  if (html.includes('</head>')) {
+    return html.replace('</head>', `${script}\n  </head>`);
+  }
+  return `${script}${html}`;
+}
+
 app.post('/api/public/bootstrap', (req, res) => {
   const ipHash = hashIdentifier(extractClientIp(req));
   const rate = checkRateLimit(`boot:${ipHash}`, 60, 60_000);
@@ -144,7 +187,6 @@ app.post('/api/public/bootstrap', (req, res) => {
   const rawSession = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
   const rawVisitor = typeof req.body?.visitorKey === 'string' ? req.body.visitorKey.trim() : '';
   const rawDeviceBody = typeof req.body?.deviceKey === 'string' ? req.body.deviceKey.trim() : '';
-  const cookieDevice = parseCookieValue(req.headers.cookie, 'zavora_did') || '';
 
   const sessionId = /^[a-zA-Z0-9_-]{16,64}$/.test(rawSession)
     ? rawSession
@@ -152,26 +194,7 @@ app.post('/api/public/bootstrap', (req, res) => {
   const validVisitor = /^[a-zA-Z0-9_-]{12,80}$/.test(rawVisitor) ? rawVisitor : sessionId;
   const visitorHash = hashIdentifier(validVisitor);
 
-  const deviceKey =
-    /^[a-zA-Z0-9_-]{16,96}$/.test(cookieDevice)
-      ? cookieDevice
-      : /^[a-zA-Z0-9_-]{16,96}$/.test(rawDeviceBody)
-        ? rawDeviceBody
-        : generateToken(24);
-  const deviceHash = hashIdentifier(`dev:${deviceKey}`);
-
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const cookieParts = [
-    `zavora_did=${encodeURIComponent(deviceKey)}`,
-    'Path=/',
-    'HttpOnly',
-    `Max-Age=${365 * 86400}`,
-    isHttps ? 'SameSite=None' : 'SameSite=Lax',
-  ];
-  if (isHttps) {
-    cookieParts.push('Secure', 'Partitioned');
-  }
-  res.setHeader('Set-Cookie', cookieParts.join('; '));
+  const { deviceHash } = ensureDeviceCookie(req, res, rawDeviceBody);
 
   const country = extractCountry(req.headers);
 
@@ -737,6 +760,19 @@ app.put('/api/admin/config', requireAdmin, (req: AdminAuthedRequest, res) => {
       ? { bkashInstructions: body.bkashInstructions.trim().slice(0, 600) }
       : {}),
     ...(Array.isArray(body.subscriptionPlans) ? { subscriptionPlans: body.subscriptionPlans } : {}),
+    ...(typeof body.aiHelpEnabled === 'boolean' ? { aiHelpEnabled: body.aiHelpEnabled } : {}),
+    ...(typeof body.aiAssistantName === 'string'
+      ? { aiAssistantName: body.aiAssistantName.trim().slice(0, 48) || 'ZAVORA Assistant' }
+      : {}),
+    ...(typeof body.aiAssistantAvatar === 'string'
+      ? { aiAssistantAvatar: sanitizeAiAvatar(body.aiAssistantAvatar) }
+      : {}),
+    ...(typeof body.aiAssistantGreeting === 'string'
+      ? { aiAssistantGreeting: body.aiAssistantGreeting.trim().slice(0, 400) }
+      : {}),
+    ...(typeof body.aiAssistantInstructions === 'string'
+      ? { aiAssistantInstructions: body.aiAssistantInstructions.trim().slice(0, 1200) }
+      : {}),
   };
 
   const updated = db.updateConfig(safePatch);
@@ -1012,6 +1048,216 @@ app.get('/api/admin/audit', requireAdmin, (_req, res) => {
   res.json({ logs: db.getAuditLogs(200) });
 });
 
+function sanitizeAiAvatar(raw: string): string {
+  const val = raw.trim();
+  if (!val) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-zA-Z0-9+/=]+$/i.test(val) && val.length <= 650_000) {
+    return val;
+  }
+  return sanitizeUrl(val);
+}
+
+// ==========================================
+// AI HELP CENTER (PUBLIC + ADMIN)
+// ==========================================
+
+app.get('/api/public/ai-help', (req, res) => {
+  const config = db.getConfig();
+  const { deviceHash } = ensureDeviceCookie(req, res);
+  const rawSession = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+  const sessionId = /^[a-zA-Z0-9_-]{12,64}$/.test(rawSession) ? rawSession : deviceHash.slice(0, 24);
+  const country = extractCountry(req.headers);
+
+  if (!config.aiHelpEnabled) {
+    res.json({
+      enabled: false,
+      assistantName: config.aiAssistantName,
+      assistantAvatar: config.aiAssistantAvatar,
+      greeting: config.aiAssistantGreeting,
+      geminiConfigured: isGeminiConfigured(),
+      session: null,
+    });
+    return;
+  }
+
+  const session = db.getOrCreateAiHelpSession({
+    sessionId,
+    deviceHash,
+    countryName: country.name,
+  });
+
+  res.json({
+    enabled: true,
+    assistantName: config.aiAssistantName,
+    assistantAvatar: config.aiAssistantAvatar,
+    greeting: config.aiAssistantGreeting,
+    geminiConfigured: isGeminiConfigured(),
+    session,
+  });
+});
+
+app.post('/api/public/ai-help/new', (req, res) => {
+  const { deviceHash } = ensureDeviceCookie(req, res);
+  const rawSession = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+  const sessionId = /^[a-zA-Z0-9_-]{12,64}$/.test(rawSession) ? rawSession : deviceHash.slice(0, 24);
+  const country = extractCountry(req.headers);
+  const session = db.getOrCreateAiHelpSession({
+    sessionId,
+    deviceHash,
+    countryName: country.name,
+    forceNew: true,
+  });
+  res.json({ session });
+});
+
+app.post('/api/public/ai-help/message', async (req, res) => {
+  const config = db.getConfig();
+  if (!config.aiHelpEnabled) {
+    res.status(400).json({ error: 'Help Center AI assistant is currently turned off.' });
+    return;
+  }
+  const { deviceHash } = ensureDeviceCookie(req, res);
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`aihelp:${ipHash}`, 20, 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({ error: `Please wait ${rate.retryAfterSeconds}s before sending another message.` });
+    return;
+  }
+
+  const text = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1500) : '';
+  if (!text) {
+    res.status(400).json({ error: 'Please enter a message.' });
+    return;
+  }
+
+  const rawSession = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+  const sessionId = /^[a-zA-Z0-9_-]{12,64}$/.test(rawSession) ? rawSession : deviceHash.slice(0, 24);
+  const country = extractCountry(req.headers);
+  const chatId = typeof req.body?.chatId === 'string' ? req.body.chatId.trim() : '';
+
+  const session =
+    (chatId && db.getAiHelpSessionByDevice(chatId, deviceHash)) ||
+    db.getOrCreateAiHelpSession({
+      sessionId,
+      deviceHash,
+      countryName: country.name,
+    });
+
+  const priorHistory = session.messages;
+  db.addAiHelpMessage(session.id, 'user', text);
+
+  try {
+    const aiResult = await generateHelpAssistantReply({
+      config,
+      history: priorHistory,
+      userMessage: text,
+    });
+    db.addAiHelpMessage(session.id, 'assistant', aiResult.reply);
+    if (aiResult.permissionRequest) {
+      db.markAiHelpPermissionRequest(session.id, aiResult.permissionRequest);
+    }
+    const updated = db.getAiHelpSessionByDevice(session.id, deviceHash);
+    res.json({
+      session: updated,
+      escalated: Boolean(aiResult.permissionRequest),
+    });
+  } catch (err) {
+    const status = (err as { status?: number })?.status || 502;
+    const msg = err instanceof Error ? err.message : 'Unable to reach Gemini AI right now.';
+    // Save user message so admin still sees it even if AI isn't configured yet
+    if (status === 503) {
+      db.markAiHelpPermissionRequest(session.id, `User message (AI key not set): ${text.slice(0, 200)}`);
+    }
+    const updated = db.getAiHelpSessionByDevice(session.id, deviceHash);
+    res.status(status).json({
+      error: status === 503
+        ? 'Gemini AI is not configured on the server yet (GEMINI_API_KEY missing). Your message has been saved for the admin.'
+        : msg,
+      session: updated,
+    });
+  }
+});
+
+app.post('/api/public/ai-help/request-permission', (req, res) => {
+  const { deviceHash } = ensureDeviceCookie(req, res);
+  const chatId = typeof req.body?.chatId === 'string' ? req.body.chatId.trim() : '';
+  const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim().slice(0, 400) : '';
+  const session = chatId ? db.getAiHelpSessionByDevice(chatId, deviceHash) : null;
+  if (!session) {
+    res.status(404).json({ error: 'Help conversation not found.' });
+    return;
+  }
+  const lastUserMsg = [...session.messages].reverse().find((m) => m.role === 'user')?.body || 'User requested admin assistance.';
+  db.markAiHelpPermissionRequest(session.id, summary || lastUserMsg.slice(0, 240));
+  db.addAiHelpMessage(
+    session.id,
+    'assistant',
+    'Your request has been sent to the administrator for permission and review. Please check back here for their reply.'
+  );
+  res.json({ session: db.getAiHelpSessionByDevice(session.id, deviceHash) });
+});
+
+app.get('/api/admin/ai-help', requireAdmin, (req, res) => {
+  const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+  res.json({
+    sessions: db.getAiHelpSessionsForAdmin(status),
+    geminiConfigured: isGeminiConfigured(),
+  });
+});
+
+app.get('/api/admin/ai-help/:id', requireAdmin, (req, res) => {
+  const id = String(req.params.id);
+  const session = db.getAiHelpSessionDetailForAdmin(id);
+  if (!session) {
+    res.status(404).json({ error: 'Conversation not found.' });
+    return;
+  }
+  res.json({ session });
+});
+
+app.post('/api/admin/ai-help/:id/decision', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id);
+  const decisionRaw = String(req.body?.decision || 'reply');
+  const decision =
+    decisionRaw === 'approved' || decisionRaw === 'rejected' || decisionRaw === 'resolved'
+      ? decisionRaw
+      : 'reply';
+  const note = typeof req.body?.note === 'string' ? req.body.note : '';
+  const updated = db.decideAiHelpPermission({ chatId: id, decision, note });
+  if (!updated) {
+    res.status(404).json({ error: 'Conversation not found.' });
+    return;
+  }
+  db.logAudit(
+    req.admin!.username,
+    `ai_help.${decision}`,
+    'ai_help_session',
+    id,
+    note.slice(0, 120)
+  );
+  res.json({ session: updated });
+});
+
+app.post('/api/admin/ai/avatar', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const raw = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+  if (!raw.trim()) {
+    const updated = db.updateConfig({ aiAssistantAvatar: '' });
+    db.logAudit(req.admin!.username, 'ai.avatar.removed', 'site_config', '1', '');
+    realtime.broadcastConfigAndNotices();
+    res.json({ config: updated });
+    return;
+  }
+  const safe = sanitizeAiAvatar(raw);
+  if (!safe) {
+    res.status(400).json({ error: 'Invalid image file or image too large (max ~450 KB).' });
+    return;
+  }
+  const updated = db.updateConfig({ aiAssistantAvatar: safe });
+  db.logAudit(req.admin!.username, 'ai.avatar.updated', 'site_config', '1', 'Gallery upload');
+  realtime.broadcastConfigAndNotices();
+  res.json({ config: updated });
+});
+
 // ==========================================
 // VITE MIDDLEWARE (DEV) OR STATIC (PROD)
 // ==========================================
@@ -1022,15 +1268,45 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    app.use(async (req, res, next) => {
+      if (
+        req.method !== 'GET' ||
+        req.path.startsWith('/api') ||
+        req.path.startsWith('/ws') ||
+        req.path.startsWith('/@') ||
+        req.path.startsWith('/src/') ||
+        req.path.startsWith('/node_modules/') ||
+        req.path.startsWith('/assets/') ||
+        path.extname(req.path) !== '' ||
+        !(req.headers.accept || '').includes('text/html')
+      ) {
+        return next();
+      }
+      try {
+        const indexPath = path.resolve('index.html');
+        const rawHtml = fs.readFileSync(indexPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        const withPresence = injectInitialPresence(transformed, req, res);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(withPresence);
+      } catch (err) {
+        next(err);
+      }
+    });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve('dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { index: false }));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api') || req.path.startsWith('/ws')) return next();
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
+        const rawHtml = fs.readFileSync(indexFile, 'utf8');
+        const withPresence = injectInitialPresence(rawHtml, req, res);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(withPresence);
       } else {
         res.status(404).send('Build output not found. Run npm run build first.');
       }

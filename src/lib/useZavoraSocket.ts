@@ -40,11 +40,27 @@ function getOrCreateTransientKey(storage: Storage, key: string): string {
   }
 }
 
+function getInitialOnlineCount(): number {
+  try {
+    const w = window as unknown as { __ZAVORA_INITIAL_ONLINE__?: number };
+    if (
+      typeof w.__ZAVORA_INITIAL_ONLINE__ === 'number' &&
+      Number.isFinite(w.__ZAVORA_INITIAL_ONLINE__) &&
+      w.__ZAVORA_INITIAL_ONLINE__ >= 1
+    ) {
+      return Math.round(w.__ZAVORA_INITIAL_ONLINE__);
+    }
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
 export function useZavoraSocket(soundEnabled: boolean) {
   const [bootstrap, setBootstrap] = useState<PublicBootstrap | null>(null);
   const [loading, setLoading] = useState(true);
   const [wsConnected, setWsConnected] = useState(false);
-  const [onlineCount, setOnlineCount] = useState(1);
+  const [onlineCount, setOnlineCount] = useState<number>(() => getInitialOnlineCount());
   const [strangersOnlineCount, setStrangersOnlineCount] = useState(0);
   const [activeConversations, setActiveConversations] = useState(0);
   const [waitingCount, setWaitingCount] = useState(0);
@@ -78,6 +94,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const pendingQueuePrefsRef = useRef<MatchPreferences | null>(null);
+  const pendingMessagesRef = useRef<Array<{ clientId: string; body: string; replyToId: string | null }>>([]);
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
 
@@ -235,6 +252,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
 
         case 'match:found': {
           pendingQueuePrefsRef.current = null;
+          pendingMessagesRef.current = [];
           setPhase('connected');
           setPartner((data.partner as PartnerMeta) || null);
           setPartnerTyping(false);
@@ -258,6 +276,17 @@ export function useZavoraSocket(soundEnabled: boolean) {
           setPartner((data.partner as PartnerMeta) || null);
           setPartnerReconnecting(false);
           appendSystemMessage('Connection restored.');
+          if (pendingMessagesRef.current.length > 0) {
+            const queued = pendingMessagesRef.current.splice(0);
+            for (const item of queued) {
+              sendRaw({
+                type: 'chat:message',
+                clientId: item.clientId,
+                body: item.body,
+                replyToId: item.replyToId,
+              });
+            }
+          }
           break;
         }
 
@@ -515,6 +544,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
   }, [sendRaw]);
 
   const nextStranger = useCallback(() => {
+    pendingMessagesRef.current = [];
     setMessages([]);
     setPartner(null);
     setPartnerTyping(false);
@@ -533,6 +563,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
 
   const endChat = useCallback(() => {
     pendingQueuePrefsRef.current = null;
+    pendingMessagesRef.current = [];
     sendRaw({ type: 'chat:leave' });
     setPhase('ended');
     setPartnerTyping(false);
@@ -557,14 +588,23 @@ export function useZavoraSocket(soundEnabled: boolean) {
           reactions: {},
         },
       ]);
-      sendRaw({
+      const payload = {
         type: 'chat:message',
         clientId,
         body: trimmed,
         replyToId: replyTo?.id || null,
-      });
+      };
+      const ok = sendRaw(payload);
+      if (!ok) {
+        pendingMessagesRef.current.push({
+          clientId,
+          body: trimmed,
+          replyToId: replyTo?.id || null,
+        });
+        connectWs();
+      }
     },
-    [sendRaw]
+    [connectWs, sendRaw]
   );
 
   const sendTyping = useCallback(

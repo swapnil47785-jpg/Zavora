@@ -11,6 +11,9 @@ import type {
   AdminStatsSummary,
   AdminSubscriptionPayment,
   AdminSupportTicket,
+  AiHelpMessage,
+  AiHelpSessionDetail,
+  AiHelpSessionSummary,
   NoticeItem,
   PublicSubscriptionStatus,
   SiteConfig,
@@ -74,6 +77,13 @@ const DEFAULT_CONFIG: SiteConfig = {
     { id: 'plan_7d', label: '7 Days Unlimited', days: 7, priceBdt: 50 },
     { id: 'plan_30d', label: '30 Days Unlimited', days: 30, priceBdt: 150 },
   ],
+  aiHelpEnabled: true,
+  aiAssistantName: 'ZAVORA Assistant',
+  aiAssistantAvatar: '',
+  aiAssistantGreeting:
+    'Hello! I am your Help Center assistant. Ask me anything about chatting, safety, or subscriptions — and if you need admin action, I can forward your request for admin approval.',
+  aiAssistantInstructions:
+    'Be warm, brief, and helpful. Reply in the same language the user writes in (Bengali, Banglish, or English).',
 };
 
 export interface DbAdminUser {
@@ -399,6 +409,40 @@ class ZavoraDatabase {
       this.db.exec('CREATE INDEX IF NOT EXISTS idx_vs_device ON visitor_sessions(device_hash);');
       this.db
         .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)')
+        .run(new Date().toISOString());
+    }
+
+    const migrationV6 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 6')
+      .get();
+    if (!migrationV6) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS ai_help_sessions (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          device_hash TEXT NOT NULL,
+          country_name TEXT NOT NULL DEFAULT 'Unknown',
+          status TEXT NOT NULL DEFAULT 'active',
+          needs_permission INTEGER NOT NULL DEFAULT 0,
+          permission_request TEXT NOT NULL DEFAULT '',
+          admin_decision TEXT,
+          admin_note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_help_device ON ai_help_sessions(device_hash);
+        CREATE INDEX IF NOT EXISTS idx_ai_help_status ON ai_help_sessions(status);
+        CREATE TABLE IF NOT EXISTS ai_help_messages (
+          id TEXT PRIMARY KEY,
+          chat_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          body TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_help_msgs_chat ON ai_help_messages(chat_id);
+      `);
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?)')
         .run(new Date().toISOString());
     }
 
@@ -1762,6 +1806,7 @@ class ZavoraDatabase {
     return {
       dbSizeBytes,
       sessionsTotal: Number(this.db.prepare("SELECT COUNT(DISTINCT COALESCE(NULLIF(device_hash, ''), visitor_hash)) AS c FROM visitor_sessions").get()?.c || 0),
+      totalVisits: Number(this.db.prepare('SELECT COUNT(*) AS c FROM visit_events').get()?.c || 0),
       conversationsTotal: Number(this.db.prepare('SELECT COUNT(*) AS c FROM conversations').get()?.c || 0),
       openReports: Number(this.db.prepare("SELECT COUNT(*) AS c FROM reports WHERE status = 'open'").get()?.c || 0),
       pendingAppeals: Number(this.db.prepare("SELECT COUNT(*) AS c FROM ban_appeals WHERE status = 'pending'").get()?.c || 0),
@@ -1770,8 +1815,201 @@ class ZavoraDatabase {
       flaggedUsersCount: Number(this.db.prepare("SELECT COUNT(*) AS c FROM flagged_users WHERE status = 'flagged'").get()?.c || 0),
       activeSubscriptions: Number(this.db.prepare('SELECT COUNT(*) AS c FROM device_subscriptions WHERE active = 1 AND expires_at > ?').get(new Date().toISOString())?.c || 0),
       pendingSubscriptions: Number(this.db.prepare("SELECT COUNT(*) AS c FROM subscription_payments WHERE status = 'pending'").get()?.c || 0),
+      pendingAiHelp: Number(this.db.prepare("SELECT COUNT(*) AS c FROM ai_help_sessions WHERE needs_permission = 1 AND (admin_decision IS NULL OR admin_decision = 'pending')").get()?.c || 0),
       publishedNotices: Number(this.db.prepare('SELECT COUNT(*) AS c FROM notices WHERE published = 1').get()?.c || 0),
     };
+  }
+
+  private mapAiHelpSummary(row: Record<string, unknown>): AiHelpSessionSummary {
+    const id = String(row.id);
+    const lastRow = this.db
+      .prepare('SELECT body FROM ai_help_messages WHERE chat_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+      .get(id);
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS c FROM ai_help_messages WHERE chat_id = ?')
+      .get(id);
+    return {
+      id,
+      sessionId: String(row.session_id || ''),
+      sessionShort: shortSessionLabel(String(row.session_id || id)),
+      deviceShort: String(row.device_hash || '').slice(0, 8).toUpperCase(),
+      countryName: String(row.country_name || 'Unknown'),
+      status:
+        row.status === 'needs_permission' || row.status === 'resolved'
+          ? row.status
+          : 'active',
+      needsPermission: Boolean(row.needs_permission),
+      permissionRequest: String(row.permission_request || ''),
+      adminDecision:
+        row.admin_decision === 'pending' ||
+        row.admin_decision === 'approved' ||
+        row.admin_decision === 'rejected'
+          ? row.admin_decision
+          : null,
+      adminNote: String(row.admin_note || ''),
+      messageCount: Number(countRow?.c || 0),
+      lastMessage: lastRow ? String(lastRow.body || '').slice(0, 120) : '',
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  getOrCreateAiHelpSession(params: {
+    sessionId: string;
+    deviceHash: string;
+    countryName: string;
+    forceNew?: boolean;
+  }): AiHelpSessionDetail {
+    const now = new Date().toISOString();
+    let row = !params.forceNew
+      ? (this.db
+          .prepare(
+            `SELECT * FROM ai_help_sessions
+             WHERE device_hash = ?
+             ORDER BY updated_at DESC LIMIT 1`
+          )
+          .get(params.deviceHash) as Record<string, unknown> | undefined)
+      : undefined;
+
+    if (!row) {
+      const id = `hlp_${crypto.randomBytes(8).toString('hex')}`;
+      this.db
+        .prepare(
+          `INSERT INTO ai_help_sessions (id, session_id, device_hash, country_name, status, needs_permission, permission_request, admin_decision, admin_note, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'active', 0, '', NULL, '', ?, ?)`
+        )
+        .run(id, params.sessionId, params.deviceHash, params.countryName || 'Unknown', now, now);
+      row = this.db.prepare('SELECT * FROM ai_help_sessions WHERE id = ?').get(id) as Record<string, unknown>;
+    }
+
+    const summary = this.mapAiHelpSummary(row);
+    return {
+      ...summary,
+      messages: this.getAiHelpMessages(summary.id),
+    };
+  }
+
+  getAiHelpSessionByDevice(chatId: string, deviceHash: string): AiHelpSessionDetail | null {
+    const row = this.db
+      .prepare('SELECT * FROM ai_help_sessions WHERE id = ? AND device_hash = ?')
+      .get(chatId, deviceHash) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const summary = this.mapAiHelpSummary(row);
+    return {
+      ...summary,
+      messages: this.getAiHelpMessages(summary.id),
+    };
+  }
+
+  getAiHelpMessages(chatId: string): AiHelpMessage[] {
+    const rows = this.db
+      .prepare('SELECT id, chat_id, role, body, created_at FROM ai_help_messages WHERE chat_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(chatId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      chatId: String(r.chat_id),
+      role: r.role === 'assistant' || r.role === 'admin' ? r.role : 'user',
+      body: String(r.body),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  addAiHelpMessage(chatId: string, role: 'user' | 'assistant' | 'admin', body: string): AiHelpMessage {
+    const id = `hm_${crypto.randomBytes(8).toString('hex')}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO ai_help_messages (id, chat_id, role, body, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(id, chatId, role, body.slice(0, 4000), now);
+    this.db
+      .prepare('UPDATE ai_help_sessions SET updated_at = ? WHERE id = ?')
+      .run(now, chatId);
+    return { id, chatId, role, body: body.slice(0, 4000), createdAt: now };
+  }
+
+  markAiHelpPermissionRequest(chatId: string, summaryText: string) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE ai_help_sessions
+         SET status = 'needs_permission', needs_permission = 1, permission_request = ?, admin_decision = 'pending', updated_at = ?
+         WHERE id = ?`
+      )
+      .run(summaryText.slice(0, 500), now, chatId);
+  }
+
+  getAiHelpSessionsForAdmin(filter = 'all'): AiHelpSessionSummary[] {
+    let sql = 'SELECT * FROM ai_help_sessions';
+    const args: unknown[] = [];
+    if (filter === 'needs_permission') {
+      sql += " WHERE status = 'needs_permission' OR (needs_permission = 1 AND admin_decision = 'pending')";
+    } else if (filter === 'active') {
+      sql += " WHERE status = 'active'";
+    } else if (filter === 'resolved') {
+      sql += " WHERE status = 'resolved'";
+    }
+    sql += ' ORDER BY needs_permission DESC, updated_at DESC LIMIT 200';
+    const rows = this.db.prepare(sql).all(...args) as Record<string, unknown>[];
+    return rows.map((r) => this.mapAiHelpSummary(r));
+  }
+
+  getAiHelpSessionDetailForAdmin(chatId: string): AiHelpSessionDetail | null {
+    const row = this.db
+      .prepare('SELECT * FROM ai_help_sessions WHERE id = ?')
+      .get(chatId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const summary = this.mapAiHelpSummary(row);
+    return {
+      ...summary,
+      messages: this.getAiHelpMessages(summary.id),
+    };
+  }
+
+  decideAiHelpPermission(params: {
+    chatId: string;
+    decision: 'approved' | 'rejected' | 'resolved' | 'reply';
+    note: string;
+  }): AiHelpSessionDetail | null {
+    const existing = this.db
+      .prepare('SELECT * FROM ai_help_sessions WHERE id = ?')
+      .get(params.chatId) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    const note = params.note.trim().slice(0, 1500);
+
+    if (params.decision === 'approved' || params.decision === 'rejected') {
+      this.db
+        .prepare(
+          `UPDATE ai_help_sessions
+           SET admin_decision = ?, admin_note = ?, status = 'resolved', needs_permission = 0, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(params.decision, note, now, params.chatId);
+      const label = params.decision === 'approved' ? 'Admin Approved' : 'Admin Declined';
+      const replyText = note ? `[${label}] ${note}` : `[${label}] Your request has been reviewed by the administrator.`;
+      this.addAiHelpMessage(params.chatId, 'admin', replyText);
+    } else if (params.decision === 'resolved') {
+      this.db
+        .prepare(
+          `UPDATE ai_help_sessions
+           SET status = 'resolved', needs_permission = 0, admin_note = COALESCE(NULLIF(?, ''), admin_note), updated_at = ?
+           WHERE id = ?`
+        )
+        .run(note, now, params.chatId);
+      if (note) {
+        this.addAiHelpMessage(params.chatId, 'admin', note);
+      }
+    } else if (note) {
+      this.addAiHelpMessage(params.chatId, 'admin', note);
+      this.db
+        .prepare('UPDATE ai_help_sessions SET admin_note = ?, updated_at = ? WHERE id = ?')
+        .run(note, now, params.chatId);
+    }
+
+    return this.getAiHelpSessionDetailForAdmin(params.chatId);
   }
 }
 

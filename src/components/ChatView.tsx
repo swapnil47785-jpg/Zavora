@@ -150,15 +150,34 @@ export function ChatView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activeReactMsgId, setActiveReactMsgId] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [viewportBox, setViewportBox] = useState<{ height: number; offsetTop: number } | null>(null);
 
   const endRef = useRef<HTMLDivElement | null>(null);
   const typingTimerRef = useRef<number | null>(null);
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, partnerTyping, phase]);
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncViewport = () => {
+      setViewportBox({
+        height: Math.round(vv.height),
+        offsetTop: Math.round(vv.offsetTop),
+      });
+    };
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+    };
+  }, []);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages, partnerTyping, phase, viewportBox?.height]);
 
   useEffect(() => {
     const onClickOutside = (e: MouseEvent) => {
@@ -307,7 +326,14 @@ export function ChatView({
   const sharedUniversity = partner?.sharedUniversity || null;
 
   return (
-    <div className="h-[100dvh] zavora-dot-bg flex flex-col overflow-hidden">
+    <div
+      className="fixed inset-x-0 zavora-dot-bg flex flex-col overflow-hidden"
+      style={
+        viewportBox
+          ? { top: `${viewportBox.offsetTop}px`, height: `${viewportBox.height}px` }
+          : { top: 0, height: '100dvh' }
+      }
+    >
       {/* Floating Rounded Top Header Card */}
       <div className="shrink-0 px-3 pt-3 pb-1 max-w-3xl w-full mx-auto">
         <header className="relative bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-2xl px-3.5 py-2.5 shadow-[0_6px_24px_rgba(13,27,33,0.06)] flex items-center justify-between gap-3">
@@ -495,7 +521,7 @@ export function ChatView({
       </div>
 
       {/* Scrollable Message Area */}
-      <main className="flex-1 overflow-y-auto px-3 sm:px-5 py-3">
+      <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 sm:px-5 py-3">
         <div className="max-w-3xl mx-auto min-h-full flex flex-col">
           {/* Searching State */}
           {phase === 'searching' && (
@@ -801,22 +827,27 @@ export function ChatView({
             </div>
           )}
 
-          <div className="bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-full p-1.5 shadow-[0_8px_28px_rgba(13,27,33,0.08)] flex items-center gap-2">
+          <div className="w-full min-w-0 bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-full p-1.5 shadow-[0_8px_28px_rgba(13,27,33,0.08)] flex items-center gap-1.5 sm:gap-2 overflow-hidden">
             <button
               type="button"
               onClick={onNextStranger}
-              className="h-11 px-5 rounded-full bg-[#0D1B21] dark:bg-[#EDF3F5] text-white dark:text-[#0D1B21] text-sm font-semibold shrink-0 hover:opacity-90 transition-opacity"
+              className="h-10 sm:h-11 px-3.5 sm:px-5 rounded-full bg-[#0D1B21] dark:bg-[#EDF3F5] text-white dark:text-[#0D1B21] text-sm font-semibold shrink-0 hover:opacity-90 transition-opacity"
             >
               Next
             </button>
 
-            <div className="flex-1 flex items-center bg-[#F3F6F6] dark:bg-[#0A0F13] rounded-full pl-3.5 pr-1.5 min-h-[44px]">
+            <div className="flex-1 min-w-0 flex items-center bg-[#F3F6F6] dark:bg-[#0A0F13] rounded-full pl-3 sm:pl-3.5 pr-1 min-h-[40px] sm:min-h-[44px]">
               <input
-                ref={inputRef as unknown as React.RefObject<HTMLInputElement>}
+                ref={inputRef}
                 type="text"
                 disabled={phase !== 'connected'}
                 value={draft}
                 onChange={(e) => handleInputChange(e.target.value)}
+                onFocus={() => {
+                  window.setTimeout(() => {
+                    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+                  }, 120);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
@@ -824,7 +855,7 @@ export function ChatView({
                   }
                 }}
                 placeholder="Type a message"
-                className="flex-1 bg-transparent text-[15px] text-[#0D1B21] dark:text-[#EDF3F5] placeholder:text-[#7A8C94] focus:outline-none disabled:opacity-60"
+                className="flex-1 min-w-0 w-full bg-transparent text-[15px] text-[#0D1B21] dark:text-[#EDF3F5] placeholder:text-[#7A8C94] focus:outline-none disabled:opacity-60"
               />
               {phase === 'connected' && (
                 <button
@@ -837,7 +868,7 @@ export function ChatView({
                 </button>
               )}
               {config.maxMessageLength > 0 && draft.length > config.maxMessageLength * 0.75 && (
-                <span className="font-mono-data text-[10px] text-[#53646B] pr-1">
+                <span className="font-mono-data text-[10px] text-[#53646B] pr-1 shrink-0">
                   {config.maxMessageLength - draft.length}
                 </span>
               )}
@@ -848,7 +879,7 @@ export function ChatView({
               disabled={phase !== 'connected' || !draft.trim()}
               onClick={handleSend}
               aria-label="Send message"
-              className="w-11 h-11 rounded-full bg-[var(--zavora-accent)] hover:bg-[var(--zavora-accent-hover)] disabled:opacity-45 text-white inline-flex items-center justify-center shrink-0 transition-colors"
+              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[var(--zavora-accent)] hover:bg-[var(--zavora-accent-hover)] disabled:opacity-45 text-white inline-flex items-center justify-center shrink-0 transition-colors"
             >
               <Send className="w-4 h-4" />
             </button>

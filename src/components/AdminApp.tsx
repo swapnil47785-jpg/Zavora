@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   BarChart3,
   Bell,
+  Bot,
   Crown,
   FileWarning,
   Inbox,
@@ -35,6 +36,7 @@ import type {
   SubscriptionPlan,
 } from '../../shared/types.js';
 import { BrandMark } from './BrandMark.js';
+import { AdminAiHelpTab } from './AdminAiHelpTab.js';
 import { apiUrl, parseJsonSafe, wsUrl } from '../lib/api.js';
 
 type AdminTab =
@@ -45,6 +47,7 @@ type AdminTab =
   | 'subscriptions'
   | 'reports'
   | 'appeals'
+  | 'ai_help'
   | 'notices'
   | 'config'
   | 'security';
@@ -60,6 +63,7 @@ interface AdminHealth {
   waitingCount: number;
   dbSizeBytes: number;
   sessionsTotal: number;
+  totalVisits?: number;
   conversationsTotal: number;
   openReports: number;
   pendingAppeals: number;
@@ -68,6 +72,7 @@ interface AdminHealth {
   flaggedUsersCount: number;
   activeSubscriptions: number;
   pendingSubscriptions: number;
+  pendingAiHelp?: number;
   publishedNotices: number;
 }
 
@@ -89,6 +94,7 @@ const NAV_ITEMS: { id: AdminTab; label: string; icon: typeof Activity }[] = [
   { id: 'subscriptions', label: 'Subscriptions', icon: Crown },
   { id: 'reports', label: 'Reports', icon: FileWarning },
   { id: 'appeals', label: 'Appeals & Inbox', icon: Inbox },
+  { id: 'ai_help', label: 'AI Help', icon: Bot },
   { id: 'notices', label: 'Notices', icon: Bell },
   { id: 'config', label: 'Website Control', icon: Settings },
   { id: 'security', label: 'Security & Audit', icon: Shield },
@@ -133,6 +139,22 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
   const [range, setRange] = useState<AdminStatsSummary['range']>('7d');
   const [analytics, setAnalytics] = useState<AdminStatsSummary | null>(null);
   const [health, setHealth] = useState<AdminHealth | null>(null);
+  const [livePresence, setLivePresence] = useState<{
+    onlineCount: number;
+    activeConversations: number;
+    waitingCount: number;
+  }>(() => {
+    try {
+      const w = window as unknown as { __ZAVORA_INITIAL_ONLINE__?: number };
+      const initial =
+        typeof w.__ZAVORA_INITIAL_ONLINE__ === 'number' && Number.isFinite(w.__ZAVORA_INITIAL_ONLINE__) && w.__ZAVORA_INITIAL_ONLINE__ >= 1
+          ? Math.round(w.__ZAVORA_INITIAL_ONLINE__)
+          : 1;
+      return { onlineCount: initial, activeConversations: 0, waitingCount: 0 };
+    } catch {
+      return { onlineCount: 1, activeConversations: 0, waitingCount: 0 };
+    }
+  });
   const [sessions, setSessions] = useState<AdminSessionRecord[]>([]);
   const [flaggedUsers, setFlaggedUsers] = useState<AdminFlaggedUser[]>([]);
   const [subPayments, setSubPayments] = useState<AdminSubscriptionPayment[]>([]);
@@ -238,6 +260,11 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
         try {
           const data = JSON.parse(String(event.data));
           if (data.type === 'session:ready' || data.type === 'presence:update') {
+            setLivePresence((prev) => ({
+              onlineCount: Number(data.onlineCount ?? prev.onlineCount),
+              activeConversations: Number(data.activeConversations ?? prev.activeConversations),
+              waitingCount: Number(data.waitingCount ?? prev.waitingCount),
+            }));
             setHealth((prev) =>
               prev
                 ? {
@@ -982,19 +1009,25 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
           {/* OVERVIEW */}
           {tab === 'overview' && (
             <div className="space-y-6">
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
                 {[
-                  { label: 'Online now', val: health?.onlineCount ?? 0 },
-                  { label: 'Active chats', val: health?.activeConversations ?? 0 },
-                  { label: 'Waiting queue', val: health?.waitingCount ?? 0 },
-                  { label: 'Open reports', val: health?.openReports ?? 0 },
+                  { label: 'Online now', val: health?.onlineCount ?? livePresence.onlineCount, sub: 'Live right now' },
+                  {
+                    label: 'Total visitors',
+                    val: health?.sessionsTotal ?? 0,
+                    sub: `${(health?.totalVisits ?? 0).toLocaleString()} total visits`,
+                  },
+                  { label: 'Active chats', val: health?.activeConversations ?? livePresence.activeConversations, sub: '1-to-1 rooms' },
+                  { label: 'Waiting queue', val: health?.waitingCount ?? livePresence.waitingCount, sub: 'Matching now' },
+                  { label: 'Open reports', val: health?.openReports ?? 0, sub: 'Needs review' },
                 ].map((k) => (
                   <div
                     key={k.label}
                     className="bg-white dark:bg-[#131A22] border border-[#E2E6EC] dark:border-[#232E3B] rounded-xl p-4"
                   >
                     <p className="text-xs text-[#556070] dark:text-[#8FA0B2]">{k.label}</p>
-                    <p className="mt-1.5 font-mono-data text-2xl font-semibold tabular-nums">{k.val}</p>
+                    <p className="mt-1.5 font-mono-data text-2xl font-semibold tabular-nums">{k.val.toLocaleString()}</p>
+                    <p className="mt-1 text-[11px] text-[#556070] dark:text-[#8FA0B2]">{k.sub}</p>
                   </div>
                 ))}
               </div>
@@ -1057,8 +1090,12 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                   <h2 className="font-display text-base font-semibold mb-3">Moderation snapshot</h2>
                   <dl className="space-y-2.5 text-sm">
                     <div className="flex justify-between">
-                      <dt className="text-[#556070] dark:text-[#8FA0B2]">Total recorded sessions</dt>
-                      <dd className="font-mono-data">{health?.sessionsTotal ?? 0}</dd>
+                      <dt className="text-[#556070] dark:text-[#8FA0B2]">Total visitors (unique)</dt>
+                      <dd className="font-mono-data">{(health?.sessionsTotal ?? 0).toLocaleString()}</dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt className="text-[#556070] dark:text-[#8FA0B2]">Total visits (all-time)</dt>
+                      <dd className="font-mono-data">{(health?.totalVisits ?? 0).toLocaleString()}</dd>
                     </div>
                     <div className="flex justify-between">
                       <dt className="text-[#556070] dark:text-[#8FA0B2]">Total conversations</dt>
@@ -1900,6 +1937,16 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                 )}
               </div>
             </div>
+          )}
+
+          {/* AI HELP CENTER */}
+          {tab === 'ai_help' && (
+            <AdminAiHelpTab
+              config={config}
+              authFetch={authFetch}
+              onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
+              showToast={showToast}
+            />
           )}
 
           {/* NOTICES */}
