@@ -8,6 +8,7 @@ import {
   Crown,
   FileWarning,
   Gamepad2,
+  Headphones,
   Inbox,
   LogOut,
   Menu,
@@ -42,6 +43,7 @@ import { BrandMark } from './BrandMark.js';
 import { AdminAiHelpTab } from './AdminAiHelpTab.js';
 import { AdminGamesTab } from './AdminGamesTab.js';
 import { AdminAiStudioTab } from './AdminAiStudioTab.js';
+import { AdminPrivateAiTab } from './AdminPrivateAiTab.js';
 import { apiUrl, parseJsonSafe, wsUrl } from '../lib/api.js';
 
 type AdminTab =
@@ -53,6 +55,7 @@ type AdminTab =
   | 'reports'
   | 'appeals'
   | 'ai_help'
+  | 'private_ai'
   | 'ai_studio'
   | 'games'
   | 'notices'
@@ -102,6 +105,7 @@ const NAV_ITEMS: { id: AdminTab; label: string; icon: typeof Activity }[] = [
   { id: 'reports', label: 'Reports', icon: FileWarning },
   { id: 'appeals', label: 'Appeals & Inbox', icon: Inbox },
   { id: 'ai_help', label: 'AI Help', icon: Bot },
+  { id: 'private_ai', label: 'Admin AI Chat', icon: Headphones },
   { id: 'ai_studio', label: 'AI Voice & Video', icon: Mic },
   { id: 'games', label: 'Games & Fun', icon: Gamepad2 },
   { id: 'notices', label: 'Notices', icon: Bell },
@@ -2048,9 +2052,19 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
             </div>
           )}
 
-          {/* AI HELP CENTER */}
+          {/* AI HELP CENTER (USER SUPPORT CHATS) */}
           {tab === 'ai_help' && (
             <AdminAiHelpTab
+              config={config}
+              authFetch={authFetch}
+              onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
+              showToast={showToast}
+            />
+          )}
+
+          {/* PRIVATE ADMIN AI CHAT, LIVE VOICE CALL & DAILY REPORT (COMPLETELY SEPARATE) */}
+          {tab === 'private_ai' && (
+            <AdminPrivateAiTab
               config={config}
               authFetch={authFetch}
               onConfigUpdated={(nextCfg) => setConfig(nextCfg)}

@@ -8,6 +8,7 @@ import type { AdminStatsSummary, NoticeItem, SiteConfig } from './shared/types.j
 import { db } from './server/db.js';
 import { RealtimeEngine } from './server/realtime.js';
 import {
+  generateDailyWebsiteVoiceReport,
   generateHelpAssistantReply,
   generatePromoVideoScript,
   isGeminiConfigured,
@@ -1475,6 +1476,169 @@ app.post('/api/admin/ai/assistant', requireAdmin, async (req: AdminAuthedRequest
             ? err.message
             : 'Unable to reach Admin AI assistant.',
     });
+  }
+});
+
+// ==========================================
+// PRIVATE ADMIN AI CHAT & LIVE VOICE ROOM
+// Completely isolated from public user AI Help chats
+// ==========================================
+
+app.get('/api/admin/private-ai/messages', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const messages = db.getAdminPrivateAiMessages(req.admin!.username, 120);
+  const snapshot = db.getDailyReportSnapshot();
+  const live = realtime.getLiveCounts();
+  res.json({ messages, snapshot, live });
+});
+
+app.delete('/api/admin/private-ai/messages', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const deleted = db.clearAdminPrivateAiMessages(req.admin!.username);
+  db.logAudit(req.admin!.username, 'private_ai.cleared', 'admin_private_ai', req.admin!.username, `Deleted ${deleted}`);
+  res.json({ ok: true, deleted });
+});
+
+app.post('/api/admin/private-ai/daily-report', requireAdmin, async (req: AdminAuthedRequest, res) => {
+  const wantVoice = req.body?.speak !== false;
+  const config = db.getConfig();
+  const liveCounts = realtime.getLiveCounts();
+  const snapshot = db.getDailyReportSnapshot();
+
+  const { reportText } = await generateDailyWebsiteVoiceReport({
+    config,
+    liveCounts,
+    snapshot,
+  });
+
+  const savedMessage = db.addAdminPrivateAiMessage({
+    adminUsername: req.admin!.username,
+    role: 'assistant',
+    kind: 'daily_report',
+    body: reportText,
+    actions: [],
+  });
+
+  let audioBase64 = '';
+  let mimeType = 'audio/wav';
+  if (wantVoice && reportText) {
+    try {
+      const audio = await synthesizeCuteFemaleVoice({
+        text: reportText,
+        language: 'bn',
+        tone: 'sweet',
+      });
+      audioBase64 = audio.audioBase64;
+      mimeType = audio.mimeType;
+    } catch {
+      // Client gracefully falls back to browser sweet female SpeechSynthesis
+    }
+  }
+
+  res.json({
+    message: savedMessage,
+    snapshot,
+    live: liveCounts,
+    audioBase64,
+    mimeType,
+  });
+});
+
+app.post('/api/admin/private-ai/message', requireAdmin, async (req: AdminAuthedRequest, res) => {
+  const message = String(req.body?.message || '').trim().slice(0, 1500);
+  const wantVoice = req.body?.speak !== false;
+  if (!message) {
+    res.status(400).json({ error: 'Message is required.' });
+    return;
+  }
+
+  const adminUser = req.admin!.username;
+  const prior = db.getAdminPrivateAiMessages(adminUser, 14).map((m) => ({
+    role: m.role,
+    text: m.body,
+  }));
+  const userMsg = db.addAdminPrivateAiMessage({
+    adminUsername: adminUser,
+    role: 'admin',
+    kind: 'chat',
+    body: message,
+  });
+
+  try {
+    const config = db.getConfig();
+    const counts = realtime.getLiveCounts();
+    const health = db.getSystemCounts();
+    const result = await runAdminAiAssistant({
+      config,
+      stats: {
+        onlineCount: counts.onlineCount,
+        activeConversations: counts.activeConversations,
+        waitingCount: counts.waitingCount,
+        totalVisits: Number(health.totalVisits || 0),
+        openReports: Number(health.openReports || 0),
+        activeBans: Number(health.activeBans || 0),
+        pendingSubscriptions: Number(health.pendingSubscriptions || 0),
+        pendingAiHelp: Number(health.pendingAiHelp || 0),
+      },
+      history: prior,
+      message,
+    });
+
+    let updatedConfig = config;
+    if (result.configPatch && Object.keys(result.configPatch).length > 0) {
+      updatedConfig = db.updateConfig(result.configPatch);
+      db.logAudit(
+        adminUser,
+        'private_ai.action',
+        'site_config',
+        '1',
+        (result.actionsApplied || []).map((a) => a.summary).join('; ')
+      );
+      realtime.broadcastConfigAndNotices();
+    }
+
+    const assistantMsg = db.addAdminPrivateAiMessage({
+      adminUsername: adminUser,
+      role: 'assistant',
+      kind: 'chat',
+      body: result.reply,
+      actions: result.actionsApplied || [],
+    });
+
+    let audioBase64 = '';
+    let mimeType = 'audio/wav';
+    if (wantVoice && result.reply) {
+      try {
+        const hasBn = /[\u0980-\u09FF]/.test(result.reply);
+        const audio = await synthesizeCuteFemaleVoice({
+          text: result.reply,
+          language: hasBn ? 'bn' : 'en',
+          tone: 'sweet',
+        });
+        audioBase64 = audio.audioBase64;
+        mimeType = audio.mimeType;
+      } catch {
+        // Client falls back smoothly to browser female SpeechSynthesis
+      }
+    }
+
+    res.json({
+      userMessage: userMsg,
+      assistantMessage: assistantMsg,
+      actionsApplied: result.actionsApplied || [],
+      config: updatedConfig,
+      audioBase64,
+      mimeType,
+      snapshot: db.getDailyReportSnapshot(),
+      live: realtime.getLiveCounts(),
+    });
+  } catch (err) {
+    const status = (err as { status?: number })?.status || 502;
+    const errText =
+      status === 503
+        ? 'GEMINI_API_KEY is not configured on the server yet.'
+        : err instanceof Error
+          ? err.message
+          : 'Unable to reach Private Admin AI right now.';
+    res.status(status).json({ error: errText, userMessage: userMsg });
   }
 });
 

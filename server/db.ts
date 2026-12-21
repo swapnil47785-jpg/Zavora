@@ -602,6 +602,27 @@ class ZavoraDatabase {
         .run(new Date().toISOString());
     }
 
+    const migrationV9 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 9')
+      .get();
+    if (!migrationV9) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS admin_private_ai_messages (
+          id TEXT PRIMARY KEY,
+          admin_username TEXT NOT NULL,
+          role TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'chat',
+          body TEXT NOT NULL,
+          actions_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_admin_private_ai_user ON admin_private_ai_messages(admin_username, created_at);
+      `);
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (9, ?)')
+        .run(new Date().toISOString());
+    }
+
     // Reset stale online flags on server boot and run retention cleanup
     this.db.prepare('UPDATE visitor_sessions SET is_online = 0').run();
     this.runRetentionCleanup();
@@ -2302,6 +2323,129 @@ class ZavoraDatabase {
   removeAdminBypassDevice(deviceHash: string): void {
     if (!deviceHash) return;
     this.db.prepare('DELETE FROM admin_bypass_devices WHERE device_hash = ?').run(deviceHash);
+  }
+
+  getAdminPrivateAiMessages(adminUsername: string, limit = 120): Array<{
+    id: string;
+    role: 'admin' | 'assistant';
+    kind: 'chat' | 'daily_report';
+    body: string;
+    actions: Array<{ type: string; summary: string }>;
+    createdAt: string;
+  }> {
+    const safeLimit = Math.min(200, Math.max(10, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT id, role, kind, body, actions_json, created_at
+         FROM admin_private_ai_messages
+         WHERE admin_username = ?
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(adminUsername, safeLimit) as Array<Record<string, unknown>>;
+
+    return rows.reverse().map((r) => {
+      let actions: Array<{ type: string; summary: string }> = [];
+      try {
+        const parsed = JSON.parse(String(r.actions_json || '[]'));
+        if (Array.isArray(parsed)) actions = parsed;
+      } catch {
+        actions = [];
+      }
+      return {
+        id: String(r.id || ''),
+        role: r.role === 'assistant' ? 'assistant' : 'admin',
+        kind: r.kind === 'daily_report' ? 'daily_report' : 'chat',
+        body: String(r.body || ''),
+        actions,
+        createdAt: String(r.created_at || ''),
+      };
+    });
+  }
+
+  addAdminPrivateAiMessage(params: {
+    adminUsername: string;
+    role: 'admin' | 'assistant';
+    kind?: 'chat' | 'daily_report';
+    body: string;
+    actions?: Array<{ type: string; summary: string }>;
+  }) {
+    const id = `pai_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const createdAt = new Date().toISOString();
+    const kind = params.kind === 'daily_report' ? 'daily_report' : 'chat';
+    const body = params.body.trim().slice(0, 4000);
+    const actionsJson = JSON.stringify(Array.isArray(params.actions) ? params.actions.slice(0, 8) : []);
+    this.db
+      .prepare(
+        `INSERT INTO admin_private_ai_messages (id, admin_username, role, kind, body, actions_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, params.adminUsername, params.role, kind, body, actionsJson, createdAt);
+    return {
+      id,
+      role: params.role,
+      kind,
+      body,
+      actions: Array.isArray(params.actions) ? params.actions.slice(0, 8) : [],
+      createdAt,
+    };
+  }
+
+  clearAdminPrivateAiMessages(adminUsername: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS c FROM admin_private_ai_messages WHERE admin_username = ?')
+      .get(adminUsername);
+    const deleted = Number(row?.c || 0);
+    this.db
+      .prepare('DELETE FROM admin_private_ai_messages WHERE admin_username = ?')
+      .run(adminUsername);
+    return deleted;
+  }
+
+  getDailyReportSnapshot() {
+    const since24h = new Date(Date.now() - 24 * 3600_000).toISOString();
+    const sys = this.getSystemCounts();
+    const visitors24h = Number(
+      this.db
+        .prepare('SELECT COUNT(DISTINCT visitor_hash) AS c FROM visit_events WHERE created_at >= ?')
+        .get(since24h)?.c || 0
+    );
+    const conversations24h = Number(
+      this.db
+        .prepare('SELECT COUNT(*) AS c FROM conversations WHERE started_at >= ?')
+        .get(since24h)?.c || 0
+    );
+    const msgRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total, SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END) AS blocked
+         FROM message_events WHERE created_at >= ?`
+      )
+      .get(since24h);
+    const messages24h = Number(msgRow?.total || 0);
+    const blocked24h = Number(msgRow?.blocked || 0);
+    const reports24h = Number(
+      this.db
+        .prepare('SELECT COUNT(*) AS c FROM reports WHERE created_at >= ?')
+        .get(since24h)?.c || 0
+    );
+
+    return {
+      generatedAt: new Date().toISOString(),
+      visitors24h,
+      totalUniqueVisitors: Number(sys.sessionsTotal || 0),
+      totalVisits: Number(sys.totalVisits || 0),
+      conversations24h,
+      messages24h,
+      blocked24h,
+      reports24h,
+      openReports: Number(sys.openReports || 0),
+      pendingAppeals: Number(sys.pendingAppeals || 0),
+      openTickets: Number(sys.openTickets || 0),
+      activeBans: Number(sys.activeBans || 0),
+      flaggedUsersCount: Number(sys.flaggedUsersCount || 0),
+      pendingSubscriptions: Number(sys.pendingSubscriptions || 0),
+      pendingAiHelp: Number(sys.pendingAiHelp || 0),
+    };
   }
 }
 

@@ -548,3 +548,69 @@ export async function runAdminAiAssistant(params: {
     promoVideoScript,
   };
 }
+
+export async function generateDailyWebsiteVoiceReport(params: {
+  config: SiteConfig;
+  liveCounts: { onlineCount: number; activeConversations: number; waitingCount: number };
+  snapshot: {
+    visitors24h: number;
+    totalUniqueVisitors: number;
+    totalVisits: number;
+    conversations24h: number;
+    messages24h: number;
+    blocked24h: number;
+    reports24h: number;
+    openReports: number;
+    pendingAppeals: number;
+    openTickets: number;
+    activeBans: number;
+    flaggedUsersCount: number;
+    pendingSubscriptions: number;
+    pendingAiHelp: number;
+  };
+}): Promise<{ reportText: string; usedFallback: boolean }> {
+  const { config, liveCounts, snapshot } = params;
+  const fallbackLines = [
+    `শুভ দিন অ্যাডমিন! ${config.siteName}-এর আজকের রিপোর্ট দিচ্ছি।`,
+    `ওয়েবসাইট এখন ${config.serverShutdown ? 'শাটডাউন অবস্থায় বন্ধ' : 'স্বাভাবিকভাবে চালু'} আছে।`,
+    `গত ২৪ ঘণ্টায় মোট ${snapshot.visitors24h} জন ভিজিটর এসেছেন, ${snapshot.conversations24h}টি চ্যাট হয়েছে এবং ${snapshot.messages24h}টি মেসেজ আদান-প্রদান হয়েছে।`,
+    `এই মুহূর্তে অনলাইনে ${liveCounts.onlineCount} জন আছেন এবং ${liveCounts.activeConversations}টি চ্যাট চলছে।`,
+    snapshot.blocked24h > 0 || snapshot.reports24h > 0
+      ? `সুরক্ষা আপডেট: আজ ${snapshot.blocked24h}টি খারাপ বা নিষিদ্ধ মেসেজ ব্লক হয়েছে এবং ${snapshot.reports24h}টি নতুন রিপোর্ট এসেছে।`
+      : `সুরক্ষা আপডেট: আজ কোনো নতুন রিপোর্ট বা খারাপ মেসেজ পাওয়া যায়নি, সবকিছু শান্ত ও ঠিকঠাক চলছে।`,
+    snapshot.pendingAiHelp > 0 || snapshot.openReports > 0 || snapshot.pendingSubscriptions > 0
+      ? `অপেক্ষমাণ কাজ: ${snapshot.openReports}টি ওপেন রিপোর্ট, ${snapshot.pendingAiHelp}টি ইউজার হেল্প রিকোয়েস্ট এবং ${snapshot.pendingSubscriptions}টি সাবস্ক্রিপশন পেমেন্ট আপনার দেখার অপেক্ষায় আছে।`
+      : `কোনো পেন্ডিং সমস্যা নেই—সবকিছু একদম ঠিকমতো চলছে!`,
+  ];
+  const fallbackReport = fallbackLines.join(' ');
+
+  const ai = getClient();
+  if (!ai) {
+    return { reportText: fallbackReport, usedFallback: true };
+  }
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: [
+        `You are the sweet, loyal, caring personal female AI assistant exclusively for the Admin of "${config.siteName}".`,
+        'Give a short, natural, spoken Bengali daily health & user-activity report directly to the Admin (3–5 short sentences, NO bullet points, NO markdown symbols so it sounds like a natural live phone call).',
+        'Mention whether the website is running well today, exact numbers from the real data below, and any pending reports/help requests/bans the Admin should know about.',
+      ].join('\n'),
+      input: JSON.stringify({
+        siteName: config.siteName,
+        status: config.serverShutdown ? 'SHUTDOWN_ACTIVE' : config.maintenanceMode ? 'MAINTENANCE' : 'ONLINE',
+        tickerEnabled: config.tickerEnabled,
+        liveCounts,
+        last24hAndTotals: snapshot,
+      }),
+      store: false,
+    });
+    const text = (interaction.output_text || '').trim();
+    if (!text) return { reportText: fallbackReport, usedFallback: true };
+    return { reportText: text.slice(0, 1400), usedFallback: false };
+  } catch {
+    return { reportText: fallbackReport, usedFallback: true };
+  }
+}
+
