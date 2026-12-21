@@ -7,11 +7,14 @@ import {
   Bot,
   Crown,
   FileWarning,
+  Gamepad2,
   Inbox,
   LogOut,
   Menu,
+  Mic,
   Moon,
   Plus,
+  PowerOff,
   RefreshCw,
   ScrollText,
   Settings,
@@ -37,6 +40,8 @@ import type {
 } from '../../shared/types.js';
 import { BrandMark } from './BrandMark.js';
 import { AdminAiHelpTab } from './AdminAiHelpTab.js';
+import { AdminGamesTab } from './AdminGamesTab.js';
+import { AdminAiStudioTab } from './AdminAiStudioTab.js';
 import { apiUrl, parseJsonSafe, wsUrl } from '../lib/api.js';
 
 type AdminTab =
@@ -48,6 +53,8 @@ type AdminTab =
   | 'reports'
   | 'appeals'
   | 'ai_help'
+  | 'ai_studio'
+  | 'games'
   | 'notices'
   | 'config'
   | 'security';
@@ -95,6 +102,8 @@ const NAV_ITEMS: { id: AdminTab; label: string; icon: typeof Activity }[] = [
   { id: 'reports', label: 'Reports', icon: FileWarning },
   { id: 'appeals', label: 'Appeals & Inbox', icon: Inbox },
   { id: 'ai_help', label: 'AI Help', icon: Bot },
+  { id: 'ai_studio', label: 'AI Voice & Video', icon: Mic },
+  { id: 'games', label: 'Games & Fun', icon: Gamepad2 },
   { id: 'notices', label: 'Notices', icon: Bell },
   { id: 'config', label: 'Website Control', icon: Settings },
   { id: 'security', label: 'Security & Audit', icon: Shield },
@@ -1113,13 +1122,15 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
               {config && (
                 <div className="bg-white dark:bg-[#131A22] border border-[#E2E6EC] dark:border-[#232E3B] rounded-xl p-5">
                   <h2 className="font-display text-base font-semibold mb-4">Quick platform controls</h2>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                     {(
                       [
                         ['siteEnabled', 'Website active'],
                         ['chatEnabled', 'Chat enabled'],
                         ['matchmakingEnabled', 'Matchmaking open'],
                         ['maintenanceMode', 'Maintenance mode'],
+                        ['tickerEnabled', 'Top scrolling notice'],
+                        ['voiceWarningEnabled', 'AI voice warning'],
                       ] as const
                     ).map(([key, label]) => (
                       <label
@@ -1135,6 +1146,26 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                         />
                       </label>
                     ))}
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2]/70 dark:bg-[#2A1114]/70">
+                    <div className="text-xs">
+                      <p className="font-semibold text-[#991B1B] dark:text-[#FCA5A5] flex items-center gap-1.5">
+                        <PowerOff className="w-3.5 h-3.5" />
+                        Server Shutdown Lock ({config.serverShutdown ? 'ON — Users Blocked' : 'OFF — Website Open'})
+                      </p>
+                      <p className="text-[#556070] dark:text-[#8FA0B2] mt-0.5">
+                        Admin bypasses shutdown automatically. Configure message &amp; TV ticker inside AI Voice &amp; Video.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => saveConfigPatch({ serverShutdown: !config.serverShutdown })}
+                      className={`h-9 px-4 rounded-lg text-xs font-semibold text-white ${
+                        config.serverShutdown ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-[#DC2626] hover:bg-[#B91C1C]'
+                      }`}
+                    >
+                      {config.serverShutdown ? 'Reopen Server' : 'Shut Down Server'}
+                    </button>
                   </div>
                 </div>
               )}
@@ -2020,6 +2051,26 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
           {/* AI HELP CENTER */}
           {tab === 'ai_help' && (
             <AdminAiHelpTab
+              config={config}
+              authFetch={authFetch}
+              onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
+              showToast={showToast}
+            />
+          )}
+
+          {/* AI VOICE & PROMO VIDEO STUDIO */}
+          {tab === 'ai_studio' && (
+            <AdminAiStudioTab
+              config={config}
+              authFetch={authFetch}
+              onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
+              showToast={showToast}
+            />
+          )}
+
+          {/* GAMES & FUN FEATURES */}
+          {tab === 'games' && (
+            <AdminGamesTab
               config={config}
               authFetch={authFetch}
               onConfigUpdated={(nextCfg) => setConfig(nextCfg)}

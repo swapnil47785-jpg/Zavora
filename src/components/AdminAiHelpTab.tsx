@@ -11,7 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { AiHelpSessionDetail, AiHelpSessionSummary, SiteConfig } from '../../shared/types.js';
-import { AiAvatar } from './HelpCenterAiChat.js';
+import { AiAvatar, saveCachedAiAvatar } from './HelpCenterAiChat.js';
 
 interface AdminAiHelpTabProps {
   config: SiteConfig | null;
@@ -179,7 +179,10 @@ export function AdminAiHelpTab({
         showToast('err', data.error || 'Photo upload failed.');
         return;
       }
-      if (data.config) onConfigUpdated(data.config);
+      if (data.config) {
+        saveCachedAiAvatar(data.config.aiAssistantAvatar || '');
+        onConfigUpdated(data.config);
+      }
       showToast('ok', 'AI profile photo updated! All users can see it now.');
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : 'Could not upload photo.');
@@ -198,6 +201,7 @@ export function AdminAiHelpTab({
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.config) {
+        saveCachedAiAvatar('');
         onConfigUpdated(data.config);
         showToast('ok', 'AI profile photo removed.');
       }

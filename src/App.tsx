@@ -17,6 +17,9 @@ import { BeforeStartView } from './components/BeforeStartView.js';
 import { ChatView } from './components/ChatView.js';
 import { PublicPages } from './components/PublicPages.js';
 import { AdminApp } from './components/AdminApp.js';
+import { loadCachedAiAvatar, saveCachedAiAvatar } from './components/HelpCenterAiChat.js';
+import { TopTickerBar } from './components/TopTickerBar.js';
+import { ShutdownOverlay } from './components/ShutdownOverlay.js';
 
 const PRIVATE_ADMIN_PATH = '/zavora-ops';
 
@@ -248,9 +251,25 @@ function PublicAppShell({
     subscriptionPlans: [],
     aiHelpEnabled: true,
     aiAssistantName: 'ZAVORA Assistant',
-    aiAssistantAvatar: '',
+    aiAssistantAvatar: loadCachedAiAvatar(),
     aiAssistantGreeting:
       'Hello! I am your Help Center assistant. Ask me anything about chatting, safety, or subscriptions — and if you need admin action, I can forward your request for admin approval.',
+    gamesEnabled: true,
+    gamesPremiumOnly: false,
+    icebreakersEnabled: true,
+    icebreakersPremiumOnly: false,
+    pollsEnabled: true,
+    pollsPremiumOnly: false,
+    chatGames: [],
+    serverShutdown: false,
+    serverShutdownTitle: 'Server is temporarily shut down',
+    serverShutdownMessage:
+      'We are updating the website right now. Please check back shortly — access will reopen soon.',
+    tickerEnabled: false,
+    tickerText: '',
+    tickerSpeed: 'normal',
+    voiceWarningEnabled: true,
+    adminAutoRecognize: true,
   };
   const config = socket.bootstrap?.config || fallbackConfig;
 
@@ -265,11 +284,15 @@ function PublicAppShell({
       },
       true
     );
+    if (typeof liveCfg.aiAssistantAvatar === 'string') {
+      saveCachedAiAvatar(liveCfg.aiAssistantAvatar);
+    }
     document.title = `${liveCfg.siteName} — Talk to one random stranger`;
   }, [
     socket.bootstrap?.config?.accentColor,
     socket.bootstrap?.config?.accentColorDark,
     socket.bootstrap?.config?.defaultTheme,
+    socket.bootstrap?.config?.aiAssistantAvatar,
     socket.bootstrap?.config?.siteName,
     syncPalette,
   ]);
@@ -290,8 +313,22 @@ function PublicAppShell({
     }
   }, [pathOnly, socket.phase, socket.endChat, socket.cancelSearch]);
 
+  // Hard Server Shutdown Lockout (Admin bypasses automatically; /zavora-ops always stays reachable)
+  if (config.serverShutdown && !socket.isAdmin) {
+    return (
+      <ShutdownOverlay
+        siteName={config.siteName}
+        logoPreset={config.logoPreset}
+        logoUrl={config.logoUrl}
+        title={config.serverShutdownTitle}
+        message={config.serverShutdownMessage}
+        onRetry={() => window.location.reload()}
+      />
+    );
+  }
+
   // Maintenance / Website Disabled Mode
-  if (config.maintenanceMode || !config.siteEnabled) {
+  if ((config.maintenanceMode || !config.siteEnabled) && !socket.isAdmin) {
     return (
       <div className="min-h-[100dvh] zavora-dot-bg flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-3xl p-8 text-center shadow-sm">
@@ -368,6 +405,11 @@ function PublicAppShell({
   if (pathOnly === '/') {
     return (
       <>
+        <TopTickerBar
+          enabled={config.tickerEnabled}
+          text={config.tickerText}
+          speed={config.tickerSpeed}
+        />
         <HomeView
           config={config}
           onlineCount={socket.onlineCount}
@@ -419,24 +461,38 @@ function PublicAppShell({
   // Before You Start Rules & Preferences Screen
   if (pathOnly === '/start') {
     return (
-      <BeforeStartView
-        config={config}
-        preferences={socket.preferences}
-        setPreferences={socket.setPreferences}
-        onBack={() => navigate('/')}
-        onStartChat={(prefs) => {
-          socket.startMatching(prefs);
-          navigate('/chat');
-        }}
-        onNavigate={navigate}
-      />
+      <>
+        <TopTickerBar
+          enabled={config.tickerEnabled}
+          text={config.tickerText}
+          speed={config.tickerSpeed}
+        />
+        <BeforeStartView
+          config={config}
+          preferences={socket.preferences}
+          setPreferences={socket.setPreferences}
+          onBack={() => navigate('/')}
+          onStartChat={(prefs) => {
+            socket.startMatching(prefs);
+            navigate('/chat');
+          }}
+          onNavigate={navigate}
+        />
+      </>
     );
   }
 
   // Full-Viewport Chat Screen
   if (pathOnly === '/chat') {
     return (
-      <ChatView
+      <div className="h-[100dvh] flex flex-col overflow-hidden">
+        <TopTickerBar
+          enabled={config.tickerEnabled}
+          text={config.tickerText}
+          speed={config.tickerSpeed}
+        />
+        <div className="flex-1 min-h-0">
+          <ChatView
         config={config}
         wsConnected={socket.wsConnected}
         onlineCount={socket.onlineCount}
@@ -450,6 +506,14 @@ function PublicAppShell({
         waitingSeconds={socket.waitingSeconds}
         chatWarning={socket.chatWarning}
         onDismissWarning={socket.dismissWarning}
+        activeGame={socket.activeGame}
+        onSendIcebreaker={socket.sendIcebreaker}
+        onInviteGame={socket.inviteGame}
+        onAcceptGame={socket.acceptGame}
+        onDeclineGame={socket.declineGame}
+        onCloseGame={socket.closeGame}
+        onMoveGame={socket.moveGame}
+        onRematchGame={socket.rematchGame}
         ban={socket.ban}
         preferences={socket.preferences}
         notices={socket.notices}
@@ -471,13 +535,20 @@ function PublicAppShell({
         subscription={socket.subscription}
         limitPromptTick={socket.limitPromptTick}
         onSubscribe={socket.submitSubscription}
-      />
+          />
+        </div>
+      </div>
     );
   }
 
   // Secondary Info Pages (/about, /help, /feedback, /notices, /updates, /rules, /terms, /privacy)
   return (
     <div className="min-h-[100dvh] zavora-dot-bg flex flex-col">
+      <TopTickerBar
+        enabled={config.tickerEnabled}
+        text={config.tickerText}
+        speed={config.tickerSpeed}
+      />
       <header className="sticky top-0 z-30 h-14 px-4 bg-[#F3F6F6]/90 dark:bg-[#0A0F13]/90 backdrop-blur-sm border-b border-[#DEE5E7] dark:border-[#22303B]">
         <div className="max-w-4xl mx-auto h-full flex items-center justify-between gap-4">
           <button

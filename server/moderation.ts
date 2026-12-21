@@ -3,7 +3,8 @@ import type { SiteConfig } from '../shared/types.js';
 export interface FilterResult {
   allowed: boolean;
   reason?: string;
-  rule?: 'length' | 'link' | 'phone' | 'email' | 'handle' | 'banned_word' | 'empty';
+  warningBn?: string;
+  rule?: 'length' | 'link' | 'phone' | 'email' | 'handle' | 'banned_word' | 'abusive' | 'empty';
 }
 
 const URL_REGEX =
@@ -16,6 +17,41 @@ const PHONE_REGEX = /(?:\+?\d[\s\-().]*){7,15}\b/;
 
 const HANDLE_REGEX =
   /(?:^|\s)@[a-z0-9_.]{3,30}\b|\b(?:whatsapp|telegram|insta(?:gram)?|snapchat|discord|facebook|fb\.com|t\.me|wa\.me)\b/i;
+
+// Built-in safety terms for severe abuse/profanity in English, Banglish, and Bengali
+const BUILTIN_ABUSIVE_TERMS = [
+  'fuck',
+  'fucker',
+  'motherfucker',
+  'bitch',
+  'asshole',
+  'bastard',
+  'slut',
+  'whore',
+  'rape',
+  'rapist',
+  'kill yourself',
+  'kys',
+  'madarchod',
+  'magir',
+  'khanki',
+  'choda',
+  'chod',
+  'banchod',
+  'behenchod',
+  'bal',
+  'harami',
+  'kuttar baccha',
+  'মাদারচোদ',
+  'খানকি',
+  'মাগী',
+  'চুদা',
+  'বাল',
+  'হারামি',
+  'কুত্তার বাচ্চা',
+  'ধর্ষণ',
+  'মরে যা',
+];
 
 function normalizeForMatch(input: string): string {
   return input
@@ -36,6 +72,7 @@ export function filterOutgoingMessage(rawText: string, config: SiteConfig): Filt
       allowed: false,
       rule: 'length',
       reason: `Messages are limited to ${config.maxMessageLength} characters.`,
+      warningBn: `আপনার মেসেজটি খুব বড়। সর্বোচ্চ ${config.maxMessageLength} অক্ষর লেখা যাবে।`,
     };
   }
 
@@ -44,6 +81,7 @@ export function filterOutgoingMessage(rawText: string, config: SiteConfig): Filt
       allowed: false,
       rule: 'email',
       reason: 'Sharing email addresses is blocked to protect your privacy.',
+      warningBn: 'সতর্কতা! ইমেইল ঠিকানা শেয়ার করা সম্পূর্ণ নিষেধ। নিরাপত্তার জন্য আপনার মেসেজটি ব্লক করা হয়েছে।',
     };
   }
 
@@ -52,6 +90,7 @@ export function filterOutgoingMessage(rawText: string, config: SiteConfig): Filt
       allowed: false,
       rule: 'link',
       reason: 'External links and domains are blocked to prevent spam and phishing.',
+      warningBn: 'সতর্কতা! এখানে কোনো ওয়েবসাইট লিংক দেওয়া সম্পূর্ণ নিষেধ।',
     };
   }
 
@@ -60,6 +99,7 @@ export function filterOutgoingMessage(rawText: string, config: SiteConfig): Filt
       allowed: false,
       rule: 'phone',
       reason: 'Sharing phone numbers is blocked to keep conversations anonymous.',
+      warningBn: 'সতর্কতা! ফোন নাম্বার শেয়ার করা সম্পূর্ণ নিষেধ। পরিচয় গোপন রাখুন।',
     };
   }
 
@@ -68,10 +108,29 @@ export function filterOutgoingMessage(rawText: string, config: SiteConfig): Filt
       allowed: false,
       rule: 'handle',
       reason: 'Social handles and external messaging contact details are not allowed.',
+      warningBn: 'সতর্কতা! সোশ্যাল মিডিয়া আইডি বা যোগাযোগের ঠিকানা দেওয়া নিষেধ।',
     };
   }
 
   const normalized = normalizeForMatch(cleaned);
+  for (const word of BUILTIN_ABUSIVE_TERMS) {
+    const target = normalizeForMatch(word);
+    if (!target) continue;
+    if (normalized.includes(target)) {
+      const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const boundary = /^[a-z0-9]+$/i.test(target) ? new RegExp(`\\b${escaped}\\b`, 'i') : null;
+      if (!boundary || boundary.test(normalized)) {
+        return {
+          allowed: false,
+          rule: 'abusive',
+          reason: 'Abusive language or profanity is strictly forbidden here.',
+          warningBn:
+            'সতর্কতা! আপনি খারাপ কথা বা গালি দিয়েছেন। এখানে কাউকে খারাপ কথা বলা বা গালি দেওয়া সম্পূর্ণ নিষেধ।',
+        };
+      }
+    }
+  }
+
   for (const word of config.bannedWords) {
     const target = normalizeForMatch(word);
     if (!target) continue;
@@ -83,6 +142,8 @@ export function filterOutgoingMessage(rawText: string, config: SiteConfig): Filt
           allowed: false,
           rule: 'banned_word',
           reason: 'This message contains language restricted by community safety rules.',
+          warningBn:
+            'সতর্কতা! আপনি নিষিদ্ধ বা খারাপ ভাষা ব্যবহার করেছেন। নিরাপত্তার জন্য এটি সম্পূর্ণ নিষিদ্ধ।',
         };
       }
     }
@@ -90,3 +151,4 @@ export function filterOutgoingMessage(rawText: string, config: SiteConfig): Filt
 
   return { allowed: true };
 }
+

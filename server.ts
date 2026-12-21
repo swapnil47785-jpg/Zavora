@@ -7,7 +7,13 @@ import { createServer as createViteServer } from 'vite';
 import type { AdminStatsSummary, NoticeItem, SiteConfig } from './shared/types.js';
 import { db } from './server/db.js';
 import { RealtimeEngine } from './server/realtime.js';
-import { generateHelpAssistantReply, isGeminiConfigured } from './server/ai.js';
+import {
+  generateHelpAssistantReply,
+  generatePromoVideoScript,
+  isGeminiConfigured,
+  runAdminAiAssistant,
+  synthesizeCuteFemaleVoice,
+} from './server/ai.js';
 import {
   checkRateLimit,
   extractClientIp,
@@ -113,6 +119,23 @@ function publicConfigView(config: SiteConfig) {
     aiAssistantName: config.aiAssistantName,
     aiAssistantAvatar: config.aiAssistantAvatar,
     aiAssistantGreeting: config.aiAssistantGreeting,
+    gamesEnabled: config.gamesEnabled,
+    gamesPremiumOnly: config.gamesPremiumOnly,
+    icebreakersEnabled: config.icebreakersEnabled,
+    icebreakersPremiumOnly: config.icebreakersPremiumOnly,
+    pollsEnabled: config.pollsEnabled,
+    pollsPremiumOnly: config.pollsPremiumOnly,
+    chatGames: Array.isArray(config.chatGames) ? config.chatGames : [],
+    serverShutdown: Boolean(config.serverShutdown),
+    serverShutdownTitle: config.serverShutdownTitle || 'Server is temporarily shut down',
+    serverShutdownMessage:
+      config.serverShutdownMessage ||
+      'We are updating the website right now. Please check back shortly.',
+    tickerEnabled: Boolean(config.tickerEnabled),
+    tickerText: config.tickerText || '',
+    tickerSpeed: config.tickerSpeed || 'normal',
+    voiceWarningEnabled: config.voiceWarningEnabled !== false,
+    adminAutoRecognize: config.adminAutoRecognize !== false,
   };
 }
 
@@ -179,9 +202,11 @@ function injectInitialPresence(html: string, req: Request, res: Response): strin
     accentColorDark: sanitizeHexColor(cfg.accentColorDark, '#2FA8B2'),
     updatedAt: db.getConfigUpdatedAt(),
   };
+  const safeAvatar = sanitizeAiAvatar(cfg.aiAssistantAvatar || '');
   const safeJson = JSON.stringify(initialPalette).replace(/</g, '\\u003c');
-  const script = `<script>window.__ZAVORA_INITIAL_ONLINE__=${online};window.__ZAVORA_INITIAL_PALETTE__=${safeJson};</script>`;
-  // Insert BEFORE any inline theme script in <head> so first paint uses the exact DB-saved palette
+  const safeAvatarJson = JSON.stringify(safeAvatar).replace(/</g, '\\u003c');
+  const script = `<script>window.__ZAVORA_INITIAL_ONLINE__=${online};window.__ZAVORA_INITIAL_PALETTE__=${safeJson};window.__ZAVORA_INITIAL_AI_AVATAR__=${safeAvatarJson};</script>`;
+  // Insert BEFORE any inline theme script in <head> so first paint uses the exact DB-saved palette and AI avatar
   if (html.includes('<script>')) {
     return html.replace('<script>', `${script}\n    <script>`);
   }
@@ -225,14 +250,18 @@ app.post('/api/public/bootstrap', (req, res) => {
 
   const config = db.getConfig();
   const notices = db.getActiveNotices();
-  const ban = db.getActiveBan({ sessionId, ipHash, visitorHash, deviceHash });
+  const ban = db.isAdminBypassDevice(deviceHash)
+    ? null
+    : db.getActiveBan({ sessionId, ipHash, visitorHash, deviceHash });
   const subscription = db.getSubscriptionStatus(deviceHash);
+  const isAdmin = db.isAdminBypassDevice(deviceHash);
 
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.json({
     sessionId,
     config: publicConfigView(config),
+    isAdmin,
     visitorCountryCode: country.code,
     visitorCountryName: country.name,
     ...realtime.getLiveCountsIncludingDevice(deviceHash),
@@ -482,6 +511,8 @@ app.post('/api/admin/bootstrap', (req, res) => {
   const admin = db.createAdmin(username, passwordHash);
   const rawToken = generateToken(32);
   db.createAdminSession(hashToken(rawToken), admin.id, admin.username, ipHash, 12);
+  const { deviceHash } = ensureDeviceCookie(req, res);
+  db.registerAdminBypassDevice(deviceHash, admin.username, 720);
   db.logAudit(admin.username, 'admin.bootstrap', 'admin_user', admin.id, 'Initial admin claimed');
 
   res.status(201).json({
@@ -536,6 +567,8 @@ app.post('/api/admin/login', (req, res) => {
 
     const rawToken = generateToken(32);
     db.createAdminSession(hashToken(rawToken), envAdmin.id, envAdmin.username, ipHash, 12);
+    const { deviceHash: envDev } = ensureDeviceCookie(req, res);
+    db.registerAdminBypassDevice(envDev, envAdmin.username, 720);
     db.updateAdminLogin(envAdmin.id);
     db.logAudit(envAdmin.username, 'admin.login', 'session', envAdmin.id, 'Authenticated via env passcode');
     res.json({ token: rawToken, username: envAdmin.username, totpEnabled: envAdmin.totpEnabled });
@@ -562,6 +595,8 @@ app.post('/api/admin/login', (req, res) => {
 
   const rawToken = generateToken(32);
   db.createAdminSession(hashToken(rawToken), admin.id, admin.username, ipHash, 12);
+  const { deviceHash } = ensureDeviceCookie(req, res);
+  db.registerAdminBypassDevice(deviceHash, admin.username, 720);
   db.updateAdminLogin(admin.id);
   db.logAudit(admin.username, 'admin.login', 'session', admin.id, 'Authenticated');
   res.json({ token: rawToken, username: admin.username, totpEnabled: admin.totpEnabled });
@@ -610,6 +645,8 @@ app.post('/api/admin/login/totp', (req, res) => {
   pendingTotpChallenges.delete(challengeId);
   const rawToken = generateToken(32);
   db.createAdminSession(hashToken(rawToken), admin.id, admin.username, ipHash, 12);
+  const { deviceHash } = ensureDeviceCookie(req, res);
+  db.registerAdminBypassDevice(deviceHash, admin.username, 720);
   db.updateAdminLogin(admin.id);
   db.logAudit(admin.username, 'admin.login_totp', 'session', admin.id, 'Authenticated with 2FA');
   res.json({ token: rawToken, username: admin.username, totpEnabled: true });
@@ -618,6 +655,8 @@ app.post('/api/admin/login/totp', (req, res) => {
 app.post('/api/admin/logout', requireAdmin, (req: AdminAuthedRequest, res) => {
   if (req.admin) {
     db.deleteAdminSession(req.admin.tokenHash);
+    const { deviceHash } = ensureDeviceCookie(req, res);
+    db.removeAdminBypassDevice(deviceHash);
     db.logAudit(req.admin.username, 'admin.logout', 'session', req.admin.adminId, '');
   }
   res.json({ ok: true });
@@ -789,6 +828,33 @@ app.put('/api/admin/config', requireAdmin, (req: AdminAuthedRequest, res) => {
       : {}),
     ...(typeof body.aiAssistantInstructions === 'string'
       ? { aiAssistantInstructions: body.aiAssistantInstructions.trim().slice(0, 1200) }
+      : {}),
+    ...(typeof body.gamesEnabled === 'boolean' ? { gamesEnabled: body.gamesEnabled } : {}),
+    ...(typeof body.gamesPremiumOnly === 'boolean' ? { gamesPremiumOnly: body.gamesPremiumOnly } : {}),
+    ...(typeof body.icebreakersEnabled === 'boolean' ? { icebreakersEnabled: body.icebreakersEnabled } : {}),
+    ...(typeof body.icebreakersPremiumOnly === 'boolean'
+      ? { icebreakersPremiumOnly: body.icebreakersPremiumOnly }
+      : {}),
+    ...(typeof body.pollsEnabled === 'boolean' ? { pollsEnabled: body.pollsEnabled } : {}),
+    ...(typeof body.pollsPremiumOnly === 'boolean' ? { pollsPremiumOnly: body.pollsPremiumOnly } : {}),
+    ...(Array.isArray(body.chatGames) ? { chatGames: body.chatGames } : {}),
+    ...(typeof body.serverShutdown === 'boolean' ? { serverShutdown: body.serverShutdown } : {}),
+    ...(typeof body.serverShutdownTitle === 'string'
+      ? { serverShutdownTitle: body.serverShutdownTitle.trim().slice(0, 120) }
+      : {}),
+    ...(typeof body.serverShutdownMessage === 'string'
+      ? { serverShutdownMessage: body.serverShutdownMessage.trim().slice(0, 600) }
+      : {}),
+    ...(typeof body.tickerEnabled === 'boolean' ? { tickerEnabled: body.tickerEnabled } : {}),
+    ...(typeof body.tickerText === 'string' ? { tickerText: body.tickerText.trim().slice(0, 500) } : {}),
+    ...(body.tickerSpeed === 'slow' || body.tickerSpeed === 'normal' || body.tickerSpeed === 'fast'
+      ? { tickerSpeed: body.tickerSpeed }
+      : {}),
+    ...(typeof body.voiceWarningEnabled === 'boolean'
+      ? { voiceWarningEnabled: body.voiceWarningEnabled }
+      : {}),
+    ...(typeof body.adminAutoRecognize === 'boolean'
+      ? { adminAutoRecognize: body.adminAutoRecognize }
       : {}),
   };
 
@@ -1168,6 +1234,7 @@ app.post('/api/public/ai-help/message', async (req, res) => {
       config,
       history: priorHistory,
       userMessage: text,
+      isAdmin: db.isAdminBypassDevice(deviceHash),
     });
     db.addAiHelpMessage(session.id, 'assistant', aiResult.reply);
     if (aiResult.permissionRequest) {
@@ -1270,6 +1337,145 @@ app.delete('/api/admin/ai-help', requireAdmin, (req: AdminAuthedRequest, res) =>
   const deleted = db.clearAllAiHelpSessions();
   db.logAudit(req.admin!.username, 'ai_help.cleared_all', 'ai_help_session', 'all', `Deleted ${deleted}`);
   res.json({ ok: true, deleted });
+});
+
+app.post('/api/admin/ai/tts', requireAdmin, async (req: AdminAuthedRequest, res) => {
+  const text = String(req.body?.text || '').trim().slice(0, 1200);
+  const language: 'bn' | 'en' = req.body?.language === 'en' ? 'en' : 'bn';
+  const tone: 'sweet' | 'warning' | 'promo' =
+    req.body?.tone === 'warning' || req.body?.tone === 'promo' ? req.body.tone : 'sweet';
+  if (!text) {
+    res.status(400).json({ error: 'Text is required for voice synthesis.' });
+    return;
+  }
+  try {
+    const audio = await synthesizeCuteFemaleVoice({ text, language, tone });
+    res.json(audio);
+  } catch (err) {
+    const status = (err as { status?: number })?.status || 502;
+    res.status(status).json({
+      error: err instanceof Error ? err.message : 'Unable to generate voice audio right now.',
+    });
+  }
+});
+
+app.post('/api/admin/ai/promo-script', requireAdmin, async (req: AdminAuthedRequest, res) => {
+  const prompt = String(req.body?.prompt || '').trim().slice(0, 600);
+  const durationSec = Math.min(20, Math.max(15, Math.round(Number(req.body?.durationSec || 18))));
+  const config = db.getConfig();
+  try {
+    const script = await generatePromoVideoScript({ config, prompt, durationSec });
+    let audioBase64 = '';
+    let mimeType = 'audio/wav';
+    let ttsNotice = '';
+    if (isGeminiConfigured() && script.voiceoverBn) {
+      try {
+        const audio = await synthesizeCuteFemaleVoice({
+          text: script.voiceoverBn,
+          language: 'bn',
+          tone: 'promo',
+        });
+        audioBase64 = audio.audioBase64;
+        mimeType = audio.mimeType;
+      } catch {
+        ttsNotice = 'Voiceover fallback ready via browser speech.';
+      }
+    }
+    res.json({ script, audioBase64, mimeType, ttsNotice, aiConfigured: isGeminiConfigured() });
+  } catch (err) {
+    const status = (err as { status?: number })?.status || 502;
+    res.status(status).json({
+      error: err instanceof Error ? err.message : 'Unable to prepare promo script.',
+    });
+  }
+});
+
+app.post('/api/admin/ai/assistant', requireAdmin, async (req: AdminAuthedRequest, res) => {
+  const message = String(req.body?.message || '').trim().slice(0, 1200);
+  const wantVoice = req.body?.speak !== false;
+  const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+  const history = rawHistory
+    .map((m: Record<string, unknown>) => ({
+      role: m?.role === 'assistant' ? ('assistant' as const) : ('admin' as const),
+      text: String(m?.text || '').trim().slice(0, 800),
+    }))
+    .filter((m: { text: string }) => m.text.length > 0)
+    .slice(-12);
+
+  if (!message) {
+    res.status(400).json({ error: 'Message is required.' });
+    return;
+  }
+
+  try {
+    const config = db.getConfig();
+    const counts = realtime.getLiveCounts();
+    const health = db.getSystemCounts();
+    const result = await runAdminAiAssistant({
+      config,
+      stats: {
+        onlineCount: counts.onlineCount,
+        activeConversations: counts.activeConversations,
+        waitingCount: counts.waitingCount,
+        totalVisits: Number(health.totalVisits || 0),
+        openReports: Number(health.openReports || 0),
+        activeBans: Number(health.activeBans || 0),
+        pendingSubscriptions: Number(health.pendingSubscriptions || 0),
+        pendingAiHelp: Number(health.pendingAiHelp || 0),
+      },
+      history,
+      message,
+    });
+
+    let updatedConfig = config;
+    if (result.configPatch && Object.keys(result.configPatch).length > 0) {
+      updatedConfig = db.updateConfig(result.configPatch);
+      db.logAudit(
+        req.admin!.username,
+        'ai.assistant_action',
+        'site_config',
+        '1',
+        (result.actionsApplied || []).map((a) => a.summary).join('; ')
+      );
+      realtime.broadcastConfigAndNotices();
+    }
+
+    let audioBase64 = '';
+    let mimeType = 'audio/wav';
+    if (wantVoice && result.reply) {
+      try {
+        const hasBn = /[\u0980-\u09FF]/.test(result.reply);
+        const audio = await synthesizeCuteFemaleVoice({
+          text: result.reply,
+          language: hasBn ? 'bn' : 'en',
+          tone: 'sweet',
+        });
+        audioBase64 = audio.audioBase64;
+        mimeType = audio.mimeType;
+      } catch {
+        // Client falls back smoothly to browser female SpeechSynthesis
+      }
+    }
+
+    res.json({
+      reply: result.reply,
+      actionsApplied: result.actionsApplied || [],
+      config: updatedConfig,
+      promoVideoScript: result.promoVideoScript || null,
+      audioBase64,
+      mimeType,
+    });
+  } catch (err) {
+    const status = (err as { status?: number })?.status || 502;
+    res.status(status).json({
+      error:
+        status === 503
+          ? 'GEMINI_API_KEY is not configured on the server yet.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to reach Admin AI assistant.',
+    });
+  }
 });
 
 app.post('/api/admin/ai/avatar', requireAdmin, (req: AdminAuthedRequest, res) => {

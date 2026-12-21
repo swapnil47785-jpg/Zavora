@@ -8,6 +8,7 @@ import {
   Copy,
   Crown,
   Flag,
+  Gamepad2,
   HelpCircle,
   Loader2,
   LogOut,
@@ -16,12 +17,14 @@ import {
   Reply,
   Send,
   Smile,
+  Sparkles,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import type {
   ActiveBanInfo,
+  ActiveGameState,
   ChatMessage,
   ChatPhase,
   MatchPreferences,
@@ -33,6 +36,7 @@ import type {
 import { INTEREST_LABEL_MAP } from '../../shared/catalog.js';
 import { BrandMark } from './BrandMark.js';
 import { SubscriptionModal } from './SubscriptionModal.js';
+import { ChatGameCard } from './ChatGameCard.js';
 
 interface ChatViewProps {
   config: PublicBootstrap['config'];
@@ -47,12 +51,26 @@ interface ChatViewProps {
   statusNotice: string;
   waitingSeconds: number;
   chatWarning?: {
+    warningId?: string;
     warnings: number;
     threshold: number;
+    isBanning?: boolean;
     message: string;
     reason?: string;
+    voiceEnabled?: boolean;
+    aiAvatar?: string;
+    aiName?: string;
+    speaking?: boolean;
   } | null;
   onDismissWarning?: () => void;
+  activeGame?: ActiveGameState | null;
+  onSendIcebreaker?: () => void;
+  onInviteGame?: (gameId: string) => void;
+  onAcceptGame?: () => void;
+  onDeclineGame?: () => void;
+  onCloseGame?: () => void;
+  onMoveGame?: (payload: { cell?: number; pick?: string | number }) => void;
+  onRematchGame?: () => void;
   ban: ActiveBanInfo | null;
   preferences: MatchPreferences;
   notices: NoticeItem[];
@@ -127,6 +145,14 @@ export function ChatView({
   waitingSeconds,
   chatWarning,
   onDismissWarning,
+  activeGame,
+  onSendIcebreaker,
+  onInviteGame,
+  onAcceptGame,
+  onDeclineGame,
+  onCloseGame,
+  onMoveGame,
+  onRematchGame,
   ban,
   preferences,
   notices,
@@ -150,6 +176,7 @@ export function ChatView({
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
   const [showEmoji, setShowEmoji] = useState(false);
+  const [showFunMenu, setShowFunMenu] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
   const [showBlockModal, setShowBlockModal] = useState(false);
@@ -336,13 +363,21 @@ export function ChatView({
   const sharedInterests = partner?.sharedInterests || [];
   const sharedUniversity = partner?.sharedUniversity || null;
 
+  const tickerOffset = config.tickerEnabled && (config.tickerText || '').trim() ? 28 : 0;
+
   return (
     <div
       className="fixed inset-x-0 zavora-dot-bg flex flex-col overflow-hidden"
       style={
         viewportBox
-          ? { top: `${viewportBox.offsetTop}px`, height: `${viewportBox.height}px` }
-          : { top: 0, height: '100dvh' }
+          ? {
+              top: `${viewportBox.offsetTop + tickerOffset}px`,
+              height: `${Math.max(200, viewportBox.height - tickerOffset)}px`,
+            }
+          : {
+              top: `${tickerOffset}px`,
+              height: tickerOffset ? `calc(100dvh - ${tickerOffset}px)` : '100dvh',
+            }
       }
     >
       {/* Floating Rounded Top Header Card */}
@@ -813,8 +848,110 @@ export function ChatView({
       </main>
 
       {/* Floating Bottom Composer Bar */}
-      {(phase === 'connected' || phase === 'partner_left' || phase === 'ended') && (
+      {(phase === 'connected' || phase === 'partner_left' || phase === 'ended') && (() => {
+        const enabledGames = (config.chatGames || []).filter((g) => {
+          if (!g.enabled) return false;
+          if (g.type === 'would_you_rather') return Boolean(config.pollsEnabled || config.gamesEnabled);
+          return Boolean(config.gamesEnabled);
+        });
+        const hasFunMenu =
+          phase === 'connected' && (Boolean(config.icebreakersEnabled) || enabledGames.length > 0);
+        return (
         <div className="shrink-0 px-3 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] max-w-3xl w-full mx-auto">
+          {activeGame && phase === 'connected' && (
+            <ChatGameCard
+              game={activeGame}
+              onAccept={() => onAcceptGame?.()}
+              onDecline={() => onDeclineGame?.()}
+              onClose={() => onCloseGame?.()}
+              onMove={(p) => onMoveGame?.(p)}
+              onRematch={() => onRematchGame?.()}
+            />
+          )}
+
+          {showFunMenu && hasFunMenu && (
+            <div className="mb-1.5 p-3 rounded-2xl border border-[#DEE5E7] dark:border-[#22303B] bg-white dark:bg-[#121A21] shadow-lg space-y-2.5 animate-zavora-pop">
+              <div className="flex items-center justify-between">
+                <span className="font-display text-xs font-semibold text-[#0D1B21] dark:text-[#EDF3F5]">
+                  Fun &amp; 2-Player Games
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowFunMenu(false)}
+                  aria-label="Close games menu"
+                  className="w-6 h-6 rounded-full hover:bg-[#EDF1F2] dark:hover:bg-[#18222B] inline-flex items-center justify-center text-[#53646B]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {config.icebreakersEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSendIcebreaker?.();
+                    setShowFunMenu(false);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-[var(--zavora-accent-soft)] border border-[var(--zavora-accent)]/25 text-left flex items-center justify-between gap-2 hover:opacity-90"
+                >
+                  <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--zavora-accent)]">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Send random Icebreaker question
+                  </span>
+                  {config.icebreakersPremiumOnly && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-[#FEF3C7] text-[#B45309] text-[10px] font-semibold inline-flex items-center gap-0.5">
+                      <Crown className="w-2.5 h-2.5" />
+                      PRO
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {enabledGames.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[190px] overflow-y-auto">
+                  {enabledGames.map((g) => {
+                    const isPro =
+                      g.premiumOnly ||
+                      (g.type === 'would_you_rather'
+                        ? Boolean(config.pollsPremiumOnly)
+                        : Boolean(config.gamesPremiumOnly));
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => {
+                          onInviteGame?.(g.id);
+                          setShowFunMenu(false);
+                        }}
+                        className="p-2.5 rounded-xl bg-[#F3F6F6] dark:bg-[#0A0F13] border border-[#DEE5E7] dark:border-[#22303B] hover:border-[var(--zavora-accent)] text-left flex items-center gap-2.5 transition-colors"
+                      >
+                        <span className="text-lg leading-none shrink-0">{g.emoji}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-semibold text-[#0D1B21] dark:text-[#EDF3F5] truncate">
+                              {g.title}
+                            </span>
+                            {isPro && (
+                              <span className="px-1 py-0.2 rounded-full bg-[#FEF3C7] text-[#B45309] text-[9px] font-semibold inline-flex items-center gap-0.5 shrink-0">
+                                <Crown className="w-2.5 h-2.5" />
+                                PRO
+                              </span>
+                            )}
+                          </div>
+                          {g.description && (
+                            <p className="text-[10px] text-[#53646B] dark:text-[#8B9FA9] truncate">
+                              {g.description}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {replyTarget && phase === 'connected' && (
             <div className="mb-1.5 px-3.5 py-2 rounded-2xl bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] flex items-center justify-between gap-2 text-xs shadow-sm">
               <p className="truncate text-[#53646B] dark:text-[#8B9FA9]">
@@ -856,7 +993,7 @@ export function ChatView({
             <button
               type="button"
               onClick={onNextStranger}
-              className="h-10 sm:h-11 px-3.5 sm:px-5 rounded-full bg-[#0D1B21] dark:bg-[#EDF3F5] text-white dark:text-[#0D1B21] text-sm font-semibold shrink-0 hover:opacity-90 transition-opacity"
+              className="h-10 sm:h-11 px-3 sm:px-5 rounded-full bg-[#0D1B21] dark:bg-[#EDF3F5] text-white dark:text-[#0D1B21] text-xs sm:text-sm font-semibold shrink-0 hover:opacity-90 transition-opacity"
             >
               Next
             </button>
@@ -882,12 +1019,33 @@ export function ChatView({
                 placeholder="Type a message"
                 className="flex-1 min-w-0 w-full bg-transparent text-[15px] text-[#0D1B21] dark:text-[#EDF3F5] placeholder:text-[#7A8C94] focus:outline-none disabled:opacity-60"
               />
+              {hasFunMenu && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFunMenu((v) => !v);
+                    setShowEmoji(false);
+                  }}
+                  aria-label="Games and icebreakers"
+                  title="Games & fun"
+                  className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full inline-flex items-center justify-center shrink-0 transition-colors ${
+                    showFunMenu
+                      ? 'bg-[var(--zavora-accent-soft)] text-[var(--zavora-accent)]'
+                      : 'text-[#53646B] dark:text-[#8B9FA9] hover:text-[var(--zavora-accent)]'
+                  }`}
+                >
+                  <Gamepad2 className="w-4 h-4" />
+                </button>
+              )}
               {phase === 'connected' && (
                 <button
                   type="button"
-                  onClick={() => setShowEmoji((v) => !v)}
+                  onClick={() => {
+                    setShowEmoji((v) => !v);
+                    setShowFunMenu(false);
+                  }}
                   aria-label="Emoji"
-                  className="w-8 h-8 rounded-full text-[#53646B] dark:text-[#8B9FA9] hover:text-[#0D1B21] dark:hover:text-[#EDF3F5] inline-flex items-center justify-center shrink-0"
+                  className="w-7 h-7 sm:w-8 sm:h-8 rounded-full text-[#53646B] dark:text-[#8B9FA9] hover:text-[#0D1B21] dark:hover:text-[#EDF3F5] inline-flex items-center justify-center shrink-0"
                 >
                   <Smile className="w-4 h-4" />
                 </button>
@@ -910,7 +1068,8 @@ export function ChatView({
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Block Stranger Modal */}
       {showBlockModal && (
@@ -999,34 +1158,68 @@ export function ChatView({
         </div>
       )}
 
-      {/* Centered Policy Warning Modal */}
+      {/* Centered Red AI Voice Warning Modal */}
       {chatWarning && (
-        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4">
-          <div className="max-w-sm w-full bg-white dark:bg-[#121A21] border border-[#F59E0B]/40 rounded-3xl p-6 text-center shadow-2xl animate-zavora-pop">
-            <div className="w-12 h-12 mx-auto rounded-2xl bg-[#FEF3C7] dark:bg-[#3A2B0D] border border-[#F59E0B]/30 flex items-center justify-center mb-3.5">
-              <AlertTriangle className="w-6 h-6 text-[#D97706] dark:text-[#FBBF24]" />
+        <div className="fixed inset-0 z-[70] bg-red-950/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-sm w-full bg-white dark:bg-[#190C0E] border-2 border-[#DC2626] rounded-3xl p-6 text-center shadow-[0_24px_60px_rgba(220,38,38,0.4)] animate-zavora-pop">
+            <div className="relative w-16 h-16 mx-auto mb-3.5">
+              {chatWarning.aiAvatar || config.aiAssistantAvatar ? (
+                <img
+                  src={chatWarning.aiAvatar || config.aiAssistantAvatar}
+                  alt={chatWarning.aiName || config.aiAssistantName}
+                  className="w-16 h-16 rounded-full object-cover border-[3px] border-[#DC2626] shadow-md"
+                />
+              ) : (
+                <div className="w-16 h-16 rounded-full bg-[#DC2626] text-white flex items-center justify-center shadow-md">
+                  <AlertTriangle className="w-8 h-8" />
+                </div>
+              )}
+              <span className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-[#DC2626] text-white flex items-center justify-center border-2 border-white dark:border-[#190C0E]">
+                <AlertTriangle className="w-3 h-3" />
+              </span>
             </div>
-            <p className="font-mono-data text-[11px] font-semibold uppercase tracking-wide text-[#B45309] dark:text-[#FCD34D]">
-              Warning {chatWarning.warnings}/{chatWarning.threshold}
-            </p>
-            <h3 className="mt-1 font-display text-lg font-semibold text-[#0D1B21] dark:text-[#EDF3F5]">
-              Prohibited message blocked
+
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#DC2626] text-white text-[11px] font-bold uppercase tracking-wider">
+              <AlertTriangle className="w-3 h-3" />
+              {chatWarning.isBanning
+                ? 'Warning • Device Banned'
+                : `Red Warning ${chatWarning.warnings}/${chatWarning.threshold}`}
+            </div>
+
+            <h3 className="mt-2.5 font-display text-lg font-bold text-[#991B1B] dark:text-[#FCA5A5]">
+              {chatWarning.aiName || config.aiAssistantName || 'AI Safety Guard'}
             </h3>
-            <p className="mt-2 text-sm leading-relaxed text-[#53646B] dark:text-[#8B9FA9]">
+
+            <p className="mt-2 text-sm font-medium leading-relaxed text-[#0D1B21] dark:text-[#FDE8E8]">
               {chatWarning.message}
             </p>
+
             {chatWarning.reason && (
-              <p className="mt-2.5 px-3 py-2 rounded-xl bg-[#FFFBEB] dark:bg-[#2C220D] border border-[#F59E0B]/25 text-xs text-[#92400E] dark:text-[#FCD34D]">
+              <p className="mt-2.5 px-3 py-2 rounded-xl bg-[#FEF2F2] dark:bg-[#2F1316] border border-[#DC2626]/30 text-xs text-[#991B1B] dark:text-[#FCA5A5]">
                 {chatWarning.reason}
               </p>
             )}
-            <button
-              type="button"
-              onClick={() => onDismissWarning?.()}
-              className="mt-5 w-full h-10 rounded-full bg-[#C4322B] hover:opacity-90 text-white text-sm font-semibold transition-opacity"
-            >
-              I understand
-            </button>
+
+            {chatWarning.voiceEnabled && (
+              <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FEE2E2] dark:bg-[#3A161A] text-[#B91C1C] dark:text-[#FCA5A5] text-[11px] font-semibold">
+                <Volume2 className={`w-3.5 h-3.5 ${chatWarning.speaking ? 'animate-pulse' : ''}`} />
+                {chatWarning.speaking ? 'AI Voice Warning Speaking...' : 'AI Voice Warning Played'}
+              </div>
+            )}
+
+            {!chatWarning.isBanning ? (
+              <button
+                type="button"
+                onClick={() => onDismissWarning?.()}
+                className="mt-5 w-full h-10 rounded-full bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-semibold transition-colors"
+              >
+                I understand
+              </button>
+            ) : (
+              <p className="mt-4 text-xs font-semibold text-[#DC2626] dark:text-[#F87171]">
+                This device is being permanently blocked...
+              </p>
+            )}
           </div>
         </div>
       )}

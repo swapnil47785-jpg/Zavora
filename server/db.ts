@@ -14,6 +14,8 @@ import type {
   AiHelpMessage,
   AiHelpSessionDetail,
   AiHelpSessionSummary,
+  ChatGameItem,
+  ChatGameType,
   NoticeItem,
   PublicSubscriptionStatus,
   SiteConfig,
@@ -66,7 +68,7 @@ const DEFAULT_CONFIG: SiteConfig = {
   reportRetentionDays: 90,
   autoBanEnabled: true,
   autoBanPermanent: true,
-  autoBanWarningThreshold: 2,
+  autoBanWarningThreshold: 1,
   subscriptionEnabled: false,
   dailyFreeMessageLimit: 20,
   subscriptionAutoUnlock: true,
@@ -84,6 +86,89 @@ const DEFAULT_CONFIG: SiteConfig = {
     'Hello! I am your Help Center assistant. Ask me anything about chatting, safety, or subscriptions — and if you need admin action, I can forward your request for admin approval.',
   aiAssistantInstructions:
     'Be warm, brief, and helpful. Reply in the same language the user writes in (Bengali, Banglish, or English).',
+  gamesEnabled: true,
+  gamesPremiumOnly: false,
+  icebreakersEnabled: true,
+  icebreakersPremiumOnly: false,
+  pollsEnabled: true,
+  pollsPremiumOnly: false,
+  chatGames: [
+    {
+      id: 'game_tictactoe',
+      title: 'Tic-Tac-Toe',
+      emoji: '❌',
+      description: 'Classic 3×3 live grid duel with score & rematch.',
+      type: 'tic_tac_toe',
+      enabled: true,
+      premiumOnly: false,
+    },
+    {
+      id: 'game_rps',
+      title: 'Rock Paper Scissors',
+      emoji: '✊',
+      description: 'Secret simultaneous pick, revealed together!',
+      type: 'rps',
+      enabled: true,
+      premiumOnly: false,
+    },
+    {
+      id: 'game_number',
+      title: 'Lucky Number Duel',
+      emoji: '🎲',
+      description: 'Pick 1–10 — closest to the lucky number wins!',
+      type: 'number_guess',
+      enabled: true,
+      premiumOnly: false,
+    },
+    {
+      id: 'game_tod',
+      title: 'Truth or Dare',
+      emoji: '🎯',
+      description: 'Fun, safe, anonymous Truth or Dare prompts.',
+      type: 'truth_or_dare',
+      enabled: true,
+      premiumOnly: false,
+      prompts: [
+        'TRUTH: What is a tiny thing that instantly makes your day better?',
+        'TRUTH: What is the funniest misunderstanding you have ever had?',
+        'TRUTH: Which movie or song could you replay 100 times?',
+        'TRUTH: What is one secret talent nobody knows about?',
+        'TRUTH: If you could teleport anywhere right now, where would you go?',
+        'DARE: Describe your mood right now using only 3 emojis.',
+        'DARE: Send the weirdest harmless fun fact you know.',
+        'DARE: Give your chat partner a completely random compliment.',
+        'DARE: Type a 5-word story about today.',
+        'DARE: Share your dream midnight snack.',
+      ],
+    },
+    {
+      id: 'game_wyr',
+      title: 'Would You Rather',
+      emoji: '⚖️',
+      description: 'Vote privately — both choices reveal together!',
+      type: 'would_you_rather',
+      enabled: true,
+      premiumOnly: false,
+      prompts: [
+        'Never use coffee/tea again | Never use late-night snacks again',
+        'Travel to the future 50 years | Visit the past 50 years',
+        'Only listen to music | Only watch movies',
+        'Read minds for 1 day | Turn invisible for 1 day',
+        'Rainy evening with books | Sunny morning at the beach',
+        'Always be 10 mins early | Always be 10 mins late',
+        'Free flights forever | Free favorite food forever',
+      ],
+    },
+  ],
+  serverShutdown: false,
+  serverShutdownTitle: 'Server is temporarily shut down',
+  serverShutdownMessage:
+    'We are updating the website right now. Please check back shortly — access will reopen soon.',
+  tickerEnabled: false,
+  tickerText: '',
+  tickerSpeed: 'normal',
+  voiceWarningEnabled: true,
+  adminAutoRecognize: true,
 };
 
 export interface DbAdminUser {
@@ -471,6 +556,52 @@ class ZavoraDatabase {
         .run(new Date().toISOString());
     }
 
+    const migrationV8 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 8')
+      .get();
+    if (!migrationV8) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS admin_bypass_devices (
+          device_hash TEXT PRIMARY KEY,
+          username TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        );
+      `);
+      const cfgRow = this.db.prepare('SELECT config_json FROM site_config WHERE id = 1').get();
+      if (cfgRow && typeof cfgRow.config_json === 'string') {
+        try {
+          const parsed = JSON.parse(cfgRow.config_json) as Partial<SiteConfig>;
+          parsed.autoBanEnabled = true;
+          parsed.autoBanPermanent = true;
+          parsed.autoBanWarningThreshold = 1;
+          if (typeof parsed.serverShutdown !== 'boolean') parsed.serverShutdown = false;
+          if (typeof parsed.serverShutdownTitle !== 'string') {
+            parsed.serverShutdownTitle = 'Server is temporarily shut down';
+          }
+          if (typeof parsed.serverShutdownMessage !== 'string') {
+            parsed.serverShutdownMessage =
+              'We are updating the website right now. Please check back shortly — access will reopen soon.';
+          }
+          if (typeof parsed.tickerEnabled !== 'boolean') parsed.tickerEnabled = false;
+          if (typeof parsed.tickerText !== 'string') parsed.tickerText = '';
+          if (!['slow', 'normal', 'fast'].includes(String(parsed.tickerSpeed))) {
+            parsed.tickerSpeed = 'normal';
+          }
+          if (typeof parsed.voiceWarningEnabled !== 'boolean') parsed.voiceWarningEnabled = true;
+          if (typeof parsed.adminAutoRecognize !== 'boolean') parsed.adminAutoRecognize = true;
+          this.db
+            .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
+            .run(JSON.stringify(parsed), new Date().toISOString());
+        } catch {
+          // ignore malformed config
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?)')
+        .run(new Date().toISOString());
+    }
+
     // Reset stale online flags on server boot and run retention cleanup
     this.db.prepare('UPDATE visitor_sessions SET is_online = 0').run();
     this.runRetentionCleanup();
@@ -527,6 +658,69 @@ class ZavoraDatabase {
             .filter((p): p is SubscriptionPlan => p !== null)
             .slice(0, 8)
         : current.subscriptionPlans,
+      chatGames: Array.isArray(patch.chatGames)
+        ? patch.chatGames
+            .map((g, idx): ChatGameItem | null => {
+              const allowedTypes: ChatGameType[] = [
+                'tic_tac_toe',
+                'rps',
+                'number_guess',
+                'truth_or_dare',
+                'would_you_rather',
+                'custom_prompt',
+              ];
+              const title = String(g?.title || '').trim().slice(0, 48);
+              const type = allowedTypes.includes(g?.type as ChatGameType)
+                ? (g.type as ChatGameType)
+                : 'custom_prompt';
+              if (!title) return null;
+              const rawId = String(g?.id || `game_${Date.now()}_${idx}`)
+                .trim()
+                .replace(/[^a-zA-Z0-9_-]/g, '')
+                .slice(0, 40);
+              const prompts = Array.isArray(g?.prompts)
+                ? g.prompts
+                    .map((p) => String(p || '').trim().slice(0, 220))
+                    .filter(Boolean)
+                    .slice(0, 60)
+                : undefined;
+              return {
+                id: rawId || `game_${idx}`,
+                title,
+                emoji: String(g?.emoji || '🎮').trim().slice(0, 8) || '🎮',
+                description: String(g?.description || '').trim().slice(0, 120),
+                type,
+                enabled: g?.enabled !== false,
+                premiumOnly: Boolean(g?.premiumOnly),
+                ...(prompts && prompts.length > 0 ? { prompts } : {}),
+              };
+            })
+            .filter((g): g is ChatGameItem => g !== null)
+            .slice(0, 30)
+        : current.chatGames,
+      serverShutdown:
+        typeof patch.serverShutdown === 'boolean' ? patch.serverShutdown : current.serverShutdown,
+      serverShutdownTitle: String(patch.serverShutdownTitle ?? current.serverShutdownTitle)
+        .trim()
+        .slice(0, 120),
+      serverShutdownMessage: String(patch.serverShutdownMessage ?? current.serverShutdownMessage)
+        .trim()
+        .slice(0, 600),
+      tickerEnabled:
+        typeof patch.tickerEnabled === 'boolean' ? patch.tickerEnabled : current.tickerEnabled,
+      tickerText: String(patch.tickerText ?? current.tickerText).trim().slice(0, 500),
+      tickerSpeed:
+        patch.tickerSpeed === 'slow' || patch.tickerSpeed === 'normal' || patch.tickerSpeed === 'fast'
+          ? patch.tickerSpeed
+          : current.tickerSpeed,
+      voiceWarningEnabled:
+        typeof patch.voiceWarningEnabled === 'boolean'
+          ? patch.voiceWarningEnabled
+          : current.voiceWarningEnabled,
+      adminAutoRecognize:
+        typeof patch.adminAutoRecognize === 'boolean'
+          ? patch.adminAutoRecognize
+          : current.adminAutoRecognize,
     };
     this.db
       .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
@@ -2077,6 +2271,37 @@ class ZavoraDatabase {
     }
 
     return this.getAiHelpSessionDetailForAdmin(params.chatId);
+  }
+
+  registerAdminBypassDevice(deviceHash: string, username: string, ttlHours = 720): void {
+    if (!deviceHash) return;
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + ttlHours * 3600_000).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO admin_bypass_devices (device_hash, username, created_at, expires_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(device_hash) DO UPDATE SET username = excluded.username, expires_at = excluded.expires_at`
+      )
+      .run(deviceHash, username.slice(0, 64), now.toISOString(), expiresAt);
+  }
+
+  isAdminBypassDevice(deviceHash: string): boolean {
+    if (!deviceHash) return false;
+    const row = this.db
+      .prepare('SELECT expires_at FROM admin_bypass_devices WHERE device_hash = ?')
+      .get(deviceHash) as { expires_at?: string } | undefined;
+    if (!row || typeof row.expires_at !== 'string') return false;
+    if (Date.parse(row.expires_at) <= Date.now()) {
+      this.db.prepare('DELETE FROM admin_bypass_devices WHERE device_hash = ?').run(deviceHash);
+      return false;
+    }
+    return true;
+  }
+
+  removeAdminBypassDevice(deviceHash: string): void {
+    if (!deviceHash) return;
+    this.db.prepare('DELETE FROM admin_bypass_devices WHERE device_hash = ?').run(deviceHash);
   }
 }
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ActiveBanInfo,
+  ActiveGameState,
   ChatMessage,
   ChatPhase,
   MatchPreferences,
@@ -11,6 +12,7 @@ import type {
 } from '../../shared/types.js';
 import { playSoftTone } from './sound.js';
 import { apiUrl, parseJsonSafe, wsUrl } from './api.js';
+import { playBase64Audio, speakSweetFemaleFallback, stopActiveVoice } from './voice.js';
 
 const DEFAULT_PREFS: MatchPreferences = {
   scope: 'global',
@@ -76,12 +78,20 @@ export function useZavoraSocket(soundEnabled: boolean) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [statusNotice, setStatusNotice] = useState<string>('');
   const [waitingSeconds, setWaitingSeconds] = useState(0);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [chatWarning, setChatWarning] = useState<{
+    warningId?: string;
     warnings: number;
     threshold: number;
+    isBanning?: boolean;
     message: string;
     reason?: string;
+    voiceEnabled?: boolean;
+    aiAvatar?: string;
+    aiName?: string;
+    speaking?: boolean;
   } | null>(null);
+  const [activeGame, setActiveGame] = useState<ActiveGameState | null>(null);
 
   const [preferences, setPreferences] = useState<MatchPreferences>(() => {
     try {
@@ -101,6 +111,9 @@ export function useZavoraSocket(soundEnabled: boolean) {
   const reconnectTimerRef = useRef<number | null>(null);
   const pendingQueuePrefsRef = useRef<MatchPreferences | null>(null);
   const pendingMessagesRef = useRef<Array<{ clientId: string; body: string; replyToId: string | null }>>([]);
+  const warningAudioReceivedRef = useRef<string>('');
+  const warningFallbackTimerRef = useRef<number | null>(null);
+  const banDelayTimerRef = useRef<number | null>(null);
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
 
@@ -221,11 +234,15 @@ export function useZavoraSocket(soundEnabled: boolean) {
         }
 
         case 'site:update': {
+          if (typeof data.isAdmin === 'boolean') {
+            setIsAdmin(data.isAdmin);
+          }
           setBootstrap((prev) =>
             prev
               ? {
                   ...prev,
                   config: (data.config as PublicBootstrap['config']) || prev.config,
+                  isAdmin: typeof data.isAdmin === 'boolean' ? data.isAdmin : prev.isAdmin,
                   notices: Array.isArray(data.notices) ? (data.notices as NoticeItem[]) : prev.notices,
                 }
               : prev
@@ -265,6 +282,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
           setPartnerReconnecting(false);
           setStatusNotice('');
           setChatWarning(null);
+          setActiveGame(null);
           setMessages([
             {
               id: `sys_match_${Date.now()}`,
@@ -398,15 +416,96 @@ export function useZavoraSocket(soundEnabled: boolean) {
         }
 
         case 'chat:warning': {
+          const warningId = typeof data.warningId === 'string' ? data.warningId : `wrn_${Date.now()}`;
+          const message = String(
+            data.message ||
+              'সতর্কতা! এখানে খারাপ কথা বা নিষিদ্ধ মেসেজ দেওয়া সম্পূর্ণ নিষেধ।'
+          );
+          const voiceEnabled = data.voiceEnabled !== false;
+          if (warningFallbackTimerRef.current) {
+            window.clearTimeout(warningFallbackTimerRef.current);
+            warningFallbackTimerRef.current = null;
+          }
           setChatWarning({
+            warningId,
             warnings: Number(data.warnings || 1),
-            threshold: Number(data.threshold || 2),
+            threshold: Number(data.threshold || 1),
+            isBanning: Boolean(data.isBanning),
             reason: typeof data.reason === 'string' ? data.reason : undefined,
-            message: String(
-              data.message ||
-                'Warning: Bad or prohibited messages are not allowed. One more violation will permanently ban this device from the website.'
-            ),
+            message,
+            voiceEnabled,
+            aiAvatar: typeof data.aiAvatar === 'string' ? data.aiAvatar : '',
+            aiName: typeof data.aiName === 'string' ? data.aiName : 'AI Safety Guard',
+            speaking: voiceEnabled,
           });
+          if (voiceEnabled) {
+            // Give Gemini cute female TTS ~1.5s to arrive; otherwise speak cleanly via browser female voice
+            warningFallbackTimerRef.current = window.setTimeout(() => {
+              if (warningAudioReceivedRef.current === warningId) return;
+              speakSweetFemaleFallback(message, {
+                lang: 'bn',
+                tone: 'warning',
+                onEnd: () => {
+                  setChatWarning((prev) => (prev?.warningId === warningId ? { ...prev, speaking: false } : prev));
+                },
+              });
+            }, 1500);
+          }
+          break;
+        }
+
+        case 'chat:warning_audio': {
+          const warningId = typeof data.warningId === 'string' ? data.warningId : '';
+          const audioBase64 = typeof data.audioBase64 === 'string' ? data.audioBase64 : '';
+          const mimeType = typeof data.mimeType === 'string' ? data.mimeType : 'audio/wav';
+          if (audioBase64) {
+            warningAudioReceivedRef.current = warningId;
+            if (warningFallbackTimerRef.current) {
+              window.clearTimeout(warningFallbackTimerRef.current);
+              warningFallbackTimerRef.current = null;
+            }
+            setChatWarning((prev) => (prev ? { ...prev, speaking: true } : prev));
+            playBase64Audio(audioBase64, mimeType, () => {
+              setChatWarning((prev) => (prev ? { ...prev, speaking: false } : prev));
+            });
+          }
+          break;
+        }
+
+        case 'chat:icebreaker': {
+          const body = String(data.body || '');
+          if (body) appendSystemMessage(body);
+          if (soundRef.current) playSoftTone('message');
+          break;
+        }
+
+        case 'chat:feature_locked': {
+          const reason = String(data.reason || 'Upgrade to Premium to unlock this feature.');
+          if (data.subscription) {
+            setSubscription(data.subscription as PublicSubscriptionStatus);
+          }
+          if (data.openUpgrade) {
+            setLimitPromptTick((v) => v + 1);
+          }
+          appendSystemMessage(reason);
+          break;
+        }
+
+        case 'game:state': {
+          const game = data.game as ActiveGameState | undefined;
+          if (game) {
+            setActiveGame(game);
+            if (game.status === 'pending' && !game.initiatedByMe && soundRef.current) {
+              playSoftTone('message');
+            }
+          }
+          break;
+        }
+
+        case 'game:closed': {
+          setActiveGame(null);
+          const reason = String(data.reason || '');
+          if (reason) appendSystemMessage(reason);
           break;
         }
 
@@ -417,6 +516,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
           setPartnerTyping(false);
           setPartnerReconnecting(false);
           setChatWarning(null);
+          setActiveGame(null);
           const leaveReason = String(
             data.reason || 'Stranger left. Previous chat was automatically deleted.'
           );
@@ -458,11 +558,29 @@ export function useZavoraSocket(soundEnabled: boolean) {
         case 'session:banned': {
           pendingQueuePrefsRef.current = null;
           pendingMessagesRef.current = [];
-          setBan((data.ban as ActiveBanInfo) || null);
-          setChatWarning(null);
+          const nextBan = (data.ban as ActiveBanInfo) || null;
+          const delayMs = Number(data.delayScreenMs || 0);
+          setActiveGame(null);
           setMessages([]);
-          setPhase('banned');
           setPartner(null);
+          if (banDelayTimerRef.current) {
+            window.clearTimeout(banDelayTimerRef.current);
+            banDelayTimerRef.current = null;
+          }
+          if (delayMs > 0) {
+            // Keep the red warning modal + female voice warning visible before showing full ban screen
+            banDelayTimerRef.current = window.setTimeout(() => {
+              stopActiveVoice();
+              setBan(nextBan);
+              setChatWarning(null);
+              setPhase('banned');
+            }, delayMs);
+          } else {
+            stopActiveVoice();
+            setBan(nextBan);
+            setChatWarning(null);
+            setPhase('banned');
+          }
           break;
         }
 
@@ -591,6 +709,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
     setPartnerReconnecting(false);
     setStatusNotice('');
     setChatWarning(null);
+    setActiveGame(null);
     setPhase('searching');
     const ok = sendRaw({ type: 'chat:next', preferences });
     if (ok) {
@@ -612,12 +731,47 @@ export function useZavoraSocket(soundEnabled: boolean) {
     setPartnerTyping(false);
     setPartnerReconnecting(false);
     setChatWarning(null);
+    setActiveGame(null);
     setStatusNotice('Chat ended and automatically deleted.');
   }, [sendRaw]);
 
   const dismissWarning = useCallback(() => {
     setChatWarning(null);
   }, []);
+
+  const sendIcebreaker = useCallback(() => {
+    sendRaw({ type: 'chat:icebreaker' });
+  }, [sendRaw]);
+
+  const inviteGame = useCallback(
+    (gameId: string) => {
+      sendRaw({ type: 'game:invite', gameId });
+    },
+    [sendRaw]
+  );
+
+  const acceptGame = useCallback(() => {
+    sendRaw({ type: 'game:accept' });
+  }, [sendRaw]);
+
+  const declineGame = useCallback(() => {
+    sendRaw({ type: 'game:decline' });
+  }, [sendRaw]);
+
+  const closeGame = useCallback(() => {
+    sendRaw({ type: 'game:close' });
+  }, [sendRaw]);
+
+  const moveGame = useCallback(
+    (payload: { cell?: number; pick?: string | number }) => {
+      sendRaw({ type: 'game:move', ...payload });
+    },
+    [sendRaw]
+  );
+
+  const rematchGame = useCallback(() => {
+    sendRaw({ type: 'game:rematch' });
+  }, [sendRaw]);
 
   const sendMessage = useCallback(
     (body: string, replyTo?: { id: string; snippet: string; sender: 'self' | 'stranger' } | null) => {
@@ -729,6 +883,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
 
   return {
     bootstrap,
+    isAdmin: isAdmin || Boolean(bootstrap?.isAdmin),
     loading,
     wsConnected,
     onlineCount,
@@ -751,6 +906,14 @@ export function useZavoraSocket(soundEnabled: boolean) {
     waitingSeconds,
     chatWarning,
     dismissWarning,
+    activeGame,
+    sendIcebreaker,
+    inviteGame,
+    acceptGame,
+    declineGame,
+    closeGame,
+    moveGame,
+    rematchGame,
     preferences,
     setPreferences,
     startMatching,

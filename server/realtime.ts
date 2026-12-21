@@ -2,10 +2,75 @@ import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { ChatLanguage, MatchPreferences, PartnerMeta } from '../shared/types.js';
+import type {
+  ActiveGameState,
+  ChatGameItem,
+  ChatLanguage,
+  MatchPreferences,
+  PartnerMeta,
+} from '../shared/types.js';
 import { db } from './db.js';
+import { synthesizeCuteFemaleVoice } from './ai.js';
 import { filterOutgoingMessage } from './moderation.js';
 import { checkRateLimit, extractCountry, hashIdentifier, parseCookieValue } from './security.js';
+
+const ICEBREAKERS: string[] = [
+  'What is one song that always puts you in a good mood?',
+  'Tea, coffee, or something iced right now?',
+  'What is the funniest thing that happened to you this week?',
+  'If you had a free plane ticket anywhere tomorrow, where would you fly?',
+  'Night owl or early bird?',
+  'What movie or show do you recommend to everyone?',
+  'What is a tiny habit that made your life better?',
+  'Cats, dogs, or neither?',
+  'What is your all-time favorite midnight snack?',
+  'Beach sunrise or mountain sunset?',
+  'One skill you wish you could learn instantly?',
+  'What is a book, game, or video you could never get bored of?',
+  'If today had a theme song, what kind of music would it be?',
+  'What is the best piece of random advice you ever got?',
+  'Sweet food or spicy food — pick only one!',
+];
+
+const TTT_LINES: number[][] = [
+  [0, 1, 2],
+  [3, 4, 5],
+  [6, 7, 8],
+  [0, 3, 6],
+  [1, 4, 7],
+  [2, 5, 8],
+  [0, 4, 8],
+  [2, 4, 6],
+];
+
+interface ServerGameState {
+  id: string;
+  gameId: string;
+  title: string;
+  emoji: string;
+  type: ChatGameItem['type'];
+  status: 'pending' | 'active' | 'finished';
+  initiatorRole: 'A' | 'B';
+  starterRole: 'A' | 'B';
+  turn: 'A' | 'B' | null;
+  round: number;
+  scoresA: number;
+  scoresB: number;
+  draws: number;
+  board?: (null | 'A' | 'B')[];
+  winLine?: number[] | null;
+  pickA?: string | null;
+  pickB?: string | null;
+  luckyNumber?: number | null;
+  promptPool?: string[];
+  usedPromptIndices?: Set<number>;
+  promptText?: string;
+  optionA?: string;
+  optionB?: string;
+  winnerRole?: 'A' | 'B' | 'draw' | null;
+  resultTextA?: string;
+  resultTextB?: string;
+}
 
 interface BufferedMessage {
   id: string;
@@ -24,6 +89,7 @@ interface ActiveConversation {
   startedAt: number;
   messages: BufferedMessage[];
   lastReportedBy: Set<string>;
+  activeGame: ServerGameState | null;
 }
 
 interface ClientSocketState {
@@ -232,36 +298,73 @@ export class RealtimeEngine {
       aiAssistantName: config.aiAssistantName,
       aiAssistantAvatar: config.aiAssistantAvatar,
       aiAssistantGreeting: config.aiAssistantGreeting,
+      gamesEnabled: config.gamesEnabled,
+      gamesPremiumOnly: config.gamesPremiumOnly,
+      icebreakersEnabled: config.icebreakersEnabled,
+      icebreakersPremiumOnly: config.icebreakersPremiumOnly,
+      pollsEnabled: config.pollsEnabled,
+      pollsPremiumOnly: config.pollsPremiumOnly,
+      chatGames: Array.isArray(config.chatGames) ? config.chatGames : [],
+      serverShutdown: Boolean(config.serverShutdown),
+      serverShutdownTitle: config.serverShutdownTitle || 'Server is temporarily shut down',
+      serverShutdownMessage:
+        config.serverShutdownMessage ||
+        'We are updating the website right now. Please check back shortly.',
+      tickerEnabled: Boolean(config.tickerEnabled),
+      tickerText: config.tickerText || '',
+      tickerSpeed: config.tickerSpeed || 'normal',
+      voiceWarningEnabled: config.voiceWarningEnabled !== false,
+      adminAutoRecognize: config.adminAutoRecognize !== false,
     };
 
     for (const c of this.clients.values()) {
       if (c.connected && c.ws.readyState === WebSocket.OPEN) {
+        const isAdminClient = db.isAdminBypassDevice(c.deviceHash);
         this.send(c.ws, {
           type: 'site:update',
           config: publicCfg,
+          isAdmin: isAdminClient,
           notices,
           subscription: db.getSubscriptionStatus(c.deviceHash),
         });
+        if (config.serverShutdown && !isAdminClient && c.conversationId) {
+          this.leaveConversation(
+            c.sessionId,
+            'admin_closed',
+            config.serverShutdownMessage || 'Server is temporarily shut down.'
+          );
+        }
       }
     }
 
-    if (config.maintenanceMode || !config.siteEnabled || !config.matchmakingEnabled) {
-      // Clear matchmaking queue gracefully
-      const waiting = [...this.queue];
-      this.queue = [];
-      for (const sid of waiting) {
+    if (
+      config.serverShutdown ||
+      config.maintenanceMode ||
+      !config.siteEnabled ||
+      !config.matchmakingEnabled
+    ) {
+      // Clear matchmaking queue gracefully (keep admins free to test if only shutdown is active)
+      const remainingQueue: string[] = [];
+      for (const sid of this.queue) {
         const c = this.clients.get(sid);
-        if (c) {
-          c.queuePrefs = null;
-          c.queuedAt = null;
-          this.send(c.ws, {
-            type: 'queue:cancelled',
-            reason: config.maintenanceMode
+        if (!c) continue;
+        const isAdminClient = db.isAdminBypassDevice(c.deviceHash);
+        if (isAdminClient && config.serverShutdown && !config.maintenanceMode && config.siteEnabled && config.matchmakingEnabled) {
+          remainingQueue.push(sid);
+          continue;
+        }
+        c.queuePrefs = null;
+        c.queuedAt = null;
+        this.send(c.ws, {
+          type: 'queue:cancelled',
+          reason: config.serverShutdown
+            ? config.serverShutdownMessage || 'Server is temporarily shut down.'
+            : config.maintenanceMode
               ? 'Maintenance mode is active.'
               : 'Matchmaking is temporarily paused.',
-          });
-        }
+        });
       }
+      this.queue = remainingQueue;
       this.broadcastPresence();
     }
   }
@@ -476,7 +579,9 @@ export class RealtimeEngine {
       this.clients.set(sessionId, client);
     }
 
-    const activeBan = db.getActiveBan({ sessionId, ipHash, visitorHash, deviceHash });
+    const activeBan = db.isAdminBypassDevice(deviceHash)
+      ? null
+      : db.getActiveBan({ sessionId, ipHash, visitorHash, deviceHash });
     const counts = this.getLiveCounts();
     const strangersOnlineCount = this.getOtherOnlineCount(deviceHash);
     const subscription = db.getSubscriptionStatus(deviceHash);
@@ -616,12 +721,14 @@ export class RealtimeEngine {
       return;
     }
 
-    const ban = db.getActiveBan({
-      sessionId: client.sessionId,
-      ipHash: client.ipHash,
-      visitorHash: client.visitorHash,
-      deviceHash: client.deviceHash,
-    });
+    const ban = db.isAdminBypassDevice(client.deviceHash)
+      ? null
+      : db.getActiveBan({
+          sessionId: client.sessionId,
+          ipHash: client.ipHash,
+          visitorHash: client.visitorHash,
+          deviceHash: client.deviceHash,
+        });
     if (ban && type !== 'leave' && type !== 'queue:cancel') {
       this.send(client.ws, { type: 'session:banned', ban });
       return;
@@ -632,12 +739,21 @@ export class RealtimeEngine {
     switch (type) {
       case 'queue:join': {
         const config = db.getConfig();
-        if (config.maintenanceMode || !config.siteEnabled || !config.chatEnabled || !config.matchmakingEnabled) {
+        const isAdminClient = db.isAdminBypassDevice(client.deviceHash);
+        if (
+          (config.serverShutdown && !isAdminClient) ||
+          config.maintenanceMode ||
+          !config.siteEnabled ||
+          !config.chatEnabled ||
+          !config.matchmakingEnabled
+        ) {
           this.send(client.ws, {
             type: 'error',
-            message: config.maintenanceMode
-              ? config.maintenanceMessage
-              : 'Matchmaking is temporarily unavailable.',
+            message: config.serverShutdown && !isAdminClient
+              ? config.serverShutdownMessage || 'Server is temporarily shut down.'
+              : config.maintenanceMode
+                ? config.maintenanceMessage
+                : 'Matchmaking is temporarily unavailable.',
           });
           return;
         }
@@ -711,10 +827,20 @@ export class RealtimeEngine {
           this.leaveConversation(client.sessionId, 'skipped', 'Stranger disconnected and moved to a new chat.');
         }
         const config = db.getConfig();
-        if (config.maintenanceMode || !config.siteEnabled || !config.chatEnabled || !config.matchmakingEnabled) {
+        const isAdminClient = db.isAdminBypassDevice(client.deviceHash);
+        if (
+          (config.serverShutdown && !isAdminClient) ||
+          config.maintenanceMode ||
+          !config.siteEnabled ||
+          !config.chatEnabled ||
+          !config.matchmakingEnabled
+        ) {
           this.send(client.ws, {
             type: 'queue:cancelled',
-            reason: 'Matchmaking is currently paused.',
+            reason:
+              config.serverShutdown && !isAdminClient
+                ? config.serverShutdownMessage || 'Server is temporarily shut down.'
+                : 'Matchmaking is currently paused.',
           });
           return;
         }
@@ -755,6 +881,37 @@ export class RealtimeEngine {
 
       case 'chat:report': {
         this.handleReport(client, msg);
+        break;
+      }
+
+      case 'chat:icebreaker': {
+        this.handleIcebreaker(client);
+        break;
+      }
+
+      case 'game:invite': {
+        this.handleGameInvite(client, msg);
+        break;
+      }
+
+      case 'game:accept': {
+        this.handleGameAccept(client);
+        break;
+      }
+
+      case 'game:decline':
+      case 'game:close': {
+        this.handleGameClose(client, type === 'game:decline' ? 'declined' : 'closed');
+        break;
+      }
+
+      case 'game:move': {
+        this.handleGameMove(client, msg);
+        break;
+      }
+
+      case 'game:rematch': {
+        this.handleGameRematch(client);
         break;
       }
 
@@ -1018,6 +1175,7 @@ export class RealtimeEngine {
       startedAt: now,
       messages: [],
       lastReportedBy: new Set(),
+      activeGame: null,
     };
     this.conversations.set(convId, conv);
     db.createConversation(convId, a.sessionId, b.sessionId, scope, language);
@@ -1051,8 +1209,15 @@ export class RealtimeEngine {
     if (!conv) return;
 
     const config = db.getConfig();
-    if (!config.chatEnabled || config.maintenanceMode) {
-      this.send(client.ws, { type: 'error', message: 'Messaging is temporarily paused.' });
+    const isAdminClient = db.isAdminBypassDevice(client.deviceHash);
+    if (!config.chatEnabled || config.maintenanceMode || (config.serverShutdown && !isAdminClient)) {
+      this.send(client.ws, {
+        type: 'error',
+        message:
+          config.serverShutdown && !isAdminClient
+            ? config.serverShutdownMessage || 'Server is temporarily shut down.'
+            : 'Messaging is temporarily paused.',
+      });
       return;
     }
 
@@ -1089,7 +1254,7 @@ export class RealtimeEngine {
       }
     }
 
-    const filter = filterOutgoingMessage(body, config);
+    const filter = isAdminClient ? { allowed: true } : filterOutgoingMessage(body, config);
     const partnerId = conv.sessionA === client.sessionId ? conv.sessionB : conv.sessionA;
 
     if (!filter.allowed) {
@@ -1116,21 +1281,57 @@ export class RealtimeEngine {
         warnings: violationCount,
       });
 
-      const threshold = Math.max(1, config.autoBanWarningThreshold || 2);
-      if (shouldFlag && violationCount < threshold) {
-        const remaining = threshold - violationCount;
+      const threshold = Math.max(1, config.autoBanWarningThreshold || 1);
+      const willBanNow = Boolean(shouldFlag && config.autoBanEnabled && violationCount >= threshold);
+      const remaining = Math.max(0, threshold - violationCount);
+      const bnWarning =
+        filter.warningBn ||
+        'সতর্কতা! আপনি খারাপ কথা বা নিষিদ্ধ মেসেজ দিয়েছেন। এটি এখানে সম্পূর্ণ নিষেধ।';
+      const warningText = willBanNow
+        ? `${bnWarning} এই কারণে আপনার ডিভাইসটি স্থায়ীভাবে ব্যান করা হচ্ছে।`
+        : remaining === 1
+          ? `${bnWarning} আর একবার এমন করলে আপনার ডিভাইসটি স্থায়ীভাবে ব্যান করে দেওয়া হবে।`
+          : `${bnWarning} সতর্কবার্তা (${violationCount}/${threshold})।`;
+
+      if (shouldFlag) {
+        const warningId = `wrn_${crypto.randomBytes(5).toString('hex')}`;
         this.send(client.ws, {
           type: 'chat:warning',
+          warningId,
           warnings: violationCount,
           threshold,
+          isBanning: willBanNow,
           reason: filter.reason || 'Sending prohibited or abusive messages is not allowed.',
-          message:
-            remaining === 1
-              ? 'Warning: Bad or prohibited messages are not allowed here. One more violation will permanently ban this device from the website.'
-              : `Warning (${violationCount}/${threshold}): Bad or prohibited messages are not allowed. Further violations will permanently ban this device.`,
+          message: warningText,
+          voiceEnabled: config.voiceWarningEnabled !== false,
+          aiAvatar: config.aiAssistantAvatar || '',
+          aiName: config.aiAssistantName || 'AI Safety Guard',
         });
+
+        // Synthesize sweet cute female Bengali voice warning asynchronously without blocking the red modal
+        if (config.voiceWarningEnabled !== false) {
+          void synthesizeCuteFemaleVoice({
+            text: warningText,
+            language: 'bn',
+            tone: 'warning',
+          })
+            .then((audio) => {
+              if (client.connected && client.ws.readyState === WebSocket.OPEN) {
+                this.send(client.ws, {
+                  type: 'chat:warning_audio',
+                  warningId,
+                  audioBase64: audio.audioBase64,
+                  mimeType: audio.mimeType,
+                });
+              }
+            })
+            .catch(() => {
+              // Client gracefully falls back to browser female SpeechSynthesis voice
+            });
+        }
       }
-      if (shouldFlag && config.autoBanEnabled && violationCount >= threshold) {
+
+      if (willBanNow) {
         const banType = config.autoBanPermanent ? 'permanent' : 'temporary';
         const ban = db.createBan({
           sessionId: client.sessionId,
@@ -1138,22 +1339,30 @@ export class RealtimeEngine {
           visitorHash: client.visitorHash,
           deviceHash: client.deviceHash,
           reason:
-            banType === 'permanent'
-              ? 'Device permanently banned for sending prohibited or abusive messages.'
-              : 'Device temporarily restricted for repeated prohibited messages.',
+            filter.warningBn
+              ? `${filter.reason || 'Abusive or prohibited message.'}`
+              : banType === 'permanent'
+                ? 'Device permanently banned for sending prohibited or abusive messages.'
+                : 'Device temporarily restricted for repeated prohibited messages.',
           banType,
           durationHours: 24,
           createdBy: 'system',
         });
-        this.notifyBanByDevice(
-          {
-            sessionId: client.sessionId,
-            deviceHash: client.deviceHash,
-            ipHash: client.ipHash,
-            visitorHash: client.visitorHash,
-          },
-          ban
-        );
+        // Immediately end partner chat and notify partner so zero harm continues
+        if (client.conversationId) {
+          this.leaveConversation(
+            client.sessionId,
+            'admin_closed',
+            'Stranger was removed for violating community safety rules.'
+          );
+        }
+        this.removeFromQueue(client.sessionId);
+        // Send ban event with a short delay hint so the red warning modal + female voice warning finish playing
+        this.send(client.ws, {
+          type: 'session:banned',
+          ban,
+          delayScreenMs: 6500,
+        });
       }
       return;
     }
@@ -1296,8 +1505,9 @@ export class RealtimeEngine {
     const partnerId = conv.sessionA === initiatorSessionId ? conv.sessionB : conv.sessionA;
     const partner = this.clients.get(partnerId);
 
-    // Clear conversation from memory (zero history for unreported casual chats!)
+    // Clear conversation and any active game from memory (zero history for unreported casual chats!)
     conv.messages.length = 0;
+    conv.activeGame = null;
     this.conversations.delete(convId);
     db.endConversation(convId, reason);
 
@@ -1313,5 +1523,432 @@ export class RealtimeEngine {
     }
 
     this.broadcastPresence();
+  }
+
+  private isPremiumLockedForClient(
+    client: ClientSocketState,
+    featurePremiumOnly: boolean,
+    itemPremiumOnly = false
+  ): { locked: boolean; reason: string; openUpgrade: boolean } {
+    if (!featurePremiumOnly && !itemPremiumOnly) {
+      return { locked: false, reason: '', openUpgrade: false };
+    }
+    const config = db.getConfig();
+    if (!config.subscriptionEnabled) {
+      return {
+        locked: true,
+        reason: 'This feature is currently set to Premium only.',
+        openUpgrade: false,
+      };
+    }
+    const sub = db.getSubscriptionStatus(client.deviceHash);
+    if (sub.active) return { locked: false, reason: '', openUpgrade: false };
+    return {
+      locked: true,
+      reason: 'Upgrade to Premium to unlock this feature.',
+      openUpgrade: true,
+    };
+  }
+
+  private handleIcebreaker(client: ClientSocketState) {
+    if (!client.conversationId) return;
+    const conv = this.conversations.get(client.conversationId);
+    if (!conv) return;
+    const config = db.getConfig();
+    if (!config.icebreakersEnabled) {
+      this.send(client.ws, { type: 'error', message: 'Icebreaker questions are currently turned off.' });
+      return;
+    }
+    const lock = this.isPremiumLockedForClient(client, config.icebreakersPremiumOnly);
+    if (lock.locked) {
+      this.send(client.ws, {
+        type: 'chat:feature_locked',
+        feature: 'icebreaker',
+        reason: lock.reason,
+        openUpgrade: lock.openUpgrade,
+        subscription: db.getSubscriptionStatus(client.deviceHash),
+      });
+      return;
+    }
+    const q = ICEBREAKERS[Math.floor(Math.random() * ICEBREAKERS.length)];
+    const now = Date.now();
+    const id = `ice_${crypto.randomBytes(6).toString('hex')}`;
+    const body = `✨ Icebreaker: ${q}`;
+    const partner = this.getActivePartner(client);
+    this.send(client.ws, { type: 'chat:icebreaker', id, body, createdAt: now });
+    if (partner && partner.connected) {
+      this.send(partner.ws, { type: 'chat:icebreaker', id, body, createdAt: now });
+    }
+  }
+
+  private drawNextPrompt(g: ServerGameState): void {
+    const pool = g.promptPool || [];
+    if (pool.length === 0) {
+      g.promptText = 'Share something fun with your chat partner!';
+      g.optionA = 'Option A';
+      g.optionB = 'Option B';
+      return;
+    }
+    if (!g.usedPromptIndices) g.usedPromptIndices = new Set();
+    if (g.usedPromptIndices.size >= pool.length) g.usedPromptIndices.clear();
+    let idx = Math.floor(Math.random() * pool.length);
+    let guard = 0;
+    while (g.usedPromptIndices.has(idx) && guard < 30) {
+      idx = (idx + 1) % pool.length;
+      guard++;
+    }
+    g.usedPromptIndices.add(idx);
+    const raw = pool[idx];
+    if (g.type === 'would_you_rather') {
+      const parts = raw.split('|').map((s) => s.trim()).filter(Boolean);
+      g.optionA = parts[0] || 'Option A';
+      g.optionB = parts[1] || 'Option B';
+      g.promptText = 'Would you rather...';
+    } else {
+      g.promptText = raw;
+      g.optionA = undefined;
+      g.optionB = undefined;
+    }
+  }
+
+  private serializeGameForRole(g: ServerGameState, role: 'A' | 'B'): ActiveGameState {
+    const isFinished = g.status === 'finished';
+    const myPick = role === 'A' ? g.pickA || null : g.pickB || null;
+    const partnerPickRaw = role === 'A' ? g.pickB || null : g.pickA || null;
+    const scores =
+      role === 'A'
+        ? { me: g.scoresA, stranger: g.scoresB, draws: g.draws }
+        : { me: g.scoresB, stranger: g.scoresA, draws: g.draws };
+
+    let roundResult: ActiveGameState['roundResult'] = null;
+    if (isFinished && g.winnerRole) {
+      roundResult = g.winnerRole === 'draw' ? 'draw' : g.winnerRole === role ? 'win' : 'lose';
+    }
+
+    return {
+      id: g.id,
+      gameId: g.gameId,
+      title: g.title,
+      emoji: g.emoji,
+      type: g.type,
+      status: g.status,
+      initiatedByMe: g.initiatorRole === role,
+      myRole: role,
+      turn: g.turn,
+      round: g.round,
+      scores,
+      ...(g.board ? { board: g.board } : {}),
+      ...(g.winLine !== undefined ? { winLine: g.winLine } : {}),
+      myPick,
+      partnerPicked: Boolean(partnerPickRaw),
+      partnerPick: isFinished ? partnerPickRaw : null,
+      luckyNumber: isFinished ? g.luckyNumber ?? null : null,
+      ...(g.promptText ? { promptText: g.promptText } : {}),
+      ...(g.optionA ? { optionA: g.optionA } : {}),
+      ...(g.optionB ? { optionB: g.optionB } : {}),
+      roundResult,
+      resultText: role === 'A' ? g.resultTextA : g.resultTextB,
+    };
+  }
+
+  private emitGameState(conv: ActiveConversation) {
+    if (!conv.activeGame) return;
+    const clientA = this.clients.get(conv.sessionA);
+    const clientB = this.clients.get(conv.sessionB);
+    if (clientA && clientA.connected) {
+      this.send(clientA.ws, {
+        type: 'game:state',
+        game: this.serializeGameForRole(conv.activeGame, 'A'),
+      });
+    }
+    if (clientB && clientB.connected) {
+      this.send(clientB.ws, {
+        type: 'game:state',
+        game: this.serializeGameForRole(conv.activeGame, 'B'),
+      });
+    }
+  }
+
+  private handleGameInvite(client: ClientSocketState, msg: Record<string, unknown>) {
+    if (!client.conversationId) return;
+    const conv = this.conversations.get(client.conversationId);
+    if (!conv) return;
+
+    const config = db.getConfig();
+    const gameId = typeof msg.gameId === 'string' ? msg.gameId.trim() : '';
+    const games = Array.isArray(config.chatGames) ? config.chatGames : [];
+    const gameDef = games.find((g) => g.id === gameId && g.enabled);
+    if (!gameDef) {
+      this.send(client.ws, { type: 'error', message: 'This game is currently unavailable.' });
+      return;
+    }
+
+    const isPoll = gameDef.type === 'would_you_rather';
+    if (isPoll && !config.pollsEnabled && !config.gamesEnabled) {
+      this.send(client.ws, { type: 'error', message: 'Polls & games are currently turned off.' });
+      return;
+    }
+    if (!isPoll && !config.gamesEnabled) {
+      this.send(client.ws, { type: 'error', message: 'Mini-games are currently turned off.' });
+      return;
+    }
+
+    const lock = this.isPremiumLockedForClient(
+      client,
+      isPoll ? config.pollsPremiumOnly : config.gamesPremiumOnly,
+      gameDef.premiumOnly
+    );
+    if (lock.locked) {
+      this.send(client.ws, {
+        type: 'chat:feature_locked',
+        feature: isPoll ? 'poll' : 'game',
+        reason: lock.reason,
+        openUpgrade: lock.openUpgrade,
+        subscription: db.getSubscriptionStatus(client.deviceHash),
+      });
+      return;
+    }
+
+    const myRole: 'A' | 'B' = conv.sessionA === client.sessionId ? 'A' : 'B';
+    const isInstantPrompt =
+      gameDef.type === 'truth_or_dare' ||
+      gameDef.type === 'would_you_rather' ||
+      gameDef.type === 'custom_prompt';
+
+    const state: ServerGameState = {
+      id: `gm_${crypto.randomBytes(6).toString('hex')}`,
+      gameId: gameDef.id,
+      title: gameDef.title,
+      emoji: gameDef.emoji,
+      type: gameDef.type,
+      status: isInstantPrompt ? 'active' : 'pending',
+      initiatorRole: myRole,
+      starterRole: myRole,
+      turn: gameDef.type === 'tic_tac_toe' ? myRole : null,
+      round: 1,
+      scoresA: 0,
+      scoresB: 0,
+      draws: 0,
+      ...(gameDef.type === 'tic_tac_toe' ? { board: Array(9).fill(null), winLine: null } : {}),
+      pickA: null,
+      pickB: null,
+      luckyNumber: null,
+      promptPool: gameDef.prompts ? [...gameDef.prompts] : [],
+      usedPromptIndices: new Set(),
+      winnerRole: null,
+      resultTextA: '',
+      resultTextB: '',
+    };
+
+    if (isInstantPrompt) {
+      this.drawNextPrompt(state);
+    }
+
+    conv.activeGame = state;
+    this.emitGameState(conv);
+  }
+
+  private handleGameAccept(client: ClientSocketState) {
+    if (!client.conversationId) return;
+    const conv = this.conversations.get(client.conversationId);
+    if (!conv || !conv.activeGame || conv.activeGame.status !== 'pending') return;
+    const myRole: 'A' | 'B' = conv.sessionA === client.sessionId ? 'A' : 'B';
+    if (conv.activeGame.initiatorRole === myRole) return;
+    conv.activeGame.status = 'active';
+    this.emitGameState(conv);
+  }
+
+  private handleGameClose(client: ClientSocketState, reason: 'declined' | 'closed') {
+    if (!client.conversationId) return;
+    const conv = this.conversations.get(client.conversationId);
+    if (!conv || !conv.activeGame) return;
+    const title = conv.activeGame.title;
+    conv.activeGame = null;
+    const partner = this.getActivePartner(client);
+    this.send(client.ws, {
+      type: 'game:closed',
+      reason: reason === 'declined' ? `Declined ${title}.` : `Closed ${title}.`,
+    });
+    if (partner && partner.connected) {
+      this.send(partner.ws, {
+        type: 'game:closed',
+        reason:
+          reason === 'declined'
+            ? `Stranger declined ${title}.`
+            : `Stranger closed ${title}.`,
+      });
+    }
+  }
+
+  private handleGameRematch(client: ClientSocketState) {
+    if (!client.conversationId) return;
+    const conv = this.conversations.get(client.conversationId);
+    if (!conv || !conv.activeGame) return;
+    const g = conv.activeGame;
+    g.round += 1;
+    g.status = 'active';
+    g.winnerRole = null;
+    g.resultTextA = '';
+    g.resultTextB = '';
+    g.pickA = null;
+    g.pickB = null;
+    g.luckyNumber = null;
+
+    if (g.type === 'tic_tac_toe') {
+      g.starterRole = g.starterRole === 'A' ? 'B' : 'A';
+      g.turn = g.starterRole;
+      g.board = Array(9).fill(null);
+      g.winLine = null;
+    } else if (
+      g.type === 'truth_or_dare' ||
+      g.type === 'would_you_rather' ||
+      g.type === 'custom_prompt'
+    ) {
+      this.drawNextPrompt(g);
+    }
+
+    this.emitGameState(conv);
+  }
+
+  private handleGameMove(client: ClientSocketState, msg: Record<string, unknown>) {
+    if (!client.conversationId) return;
+    const conv = this.conversations.get(client.conversationId);
+    if (!conv || !conv.activeGame || conv.activeGame.status !== 'active') return;
+    const g = conv.activeGame;
+    const myRole: 'A' | 'B' = conv.sessionA === client.sessionId ? 'A' : 'B';
+
+    if (g.type === 'tic_tac_toe') {
+      const idx = Number(msg.cell);
+      if (
+        !g.board ||
+        g.turn !== myRole ||
+        !Number.isInteger(idx) ||
+        idx < 0 ||
+        idx > 8 ||
+        g.board[idx] !== null
+      ) {
+        return;
+      }
+      g.board[idx] = myRole;
+      let winLine: number[] | null = null;
+      for (const line of TTT_LINES) {
+        const [a, b, c] = line;
+        if (g.board[a] && g.board[a] === g.board[b] && g.board[a] === g.board[c]) {
+          winLine = line;
+          break;
+        }
+      }
+      if (winLine) {
+        g.winLine = winLine;
+        g.status = 'finished';
+        g.turn = null;
+        g.winnerRole = myRole;
+        if (myRole === 'A') {
+          g.scoresA += 1;
+          g.resultTextA = 'You won!';
+          g.resultTextB = 'Stranger won!';
+        } else {
+          g.scoresB += 1;
+          g.resultTextB = 'You won!';
+          g.resultTextA = 'Stranger won!';
+        }
+      } else if (g.board.every((cell) => cell !== null)) {
+        g.status = 'finished';
+        g.turn = null;
+        g.winnerRole = 'draw';
+        g.draws += 1;
+        g.resultTextA = 'It is a draw!';
+        g.resultTextB = 'It is a draw!';
+      } else {
+        g.turn = myRole === 'A' ? 'B' : 'A';
+      }
+      this.emitGameState(conv);
+      return;
+    }
+
+    if (g.type === 'rps') {
+      const pick = typeof msg.pick === 'string' ? msg.pick : '';
+      if (!['rock', 'paper', 'scissors'].includes(pick)) return;
+      if (myRole === 'A' && !g.pickA) g.pickA = pick;
+      else if (myRole === 'B' && !g.pickB) g.pickB = pick;
+      else return;
+
+      if (g.pickA && g.pickB) {
+        g.status = 'finished';
+        if (g.pickA === g.pickB) {
+          g.winnerRole = 'draw';
+          g.draws += 1;
+          g.resultTextA = 'Draw! Same pick.';
+          g.resultTextB = 'Draw! Same pick.';
+        } else if (
+          (g.pickA === 'rock' && g.pickB === 'scissors') ||
+          (g.pickA === 'paper' && g.pickB === 'rock') ||
+          (g.pickA === 'scissors' && g.pickB === 'paper')
+        ) {
+          g.winnerRole = 'A';
+          g.scoresA += 1;
+          g.resultTextA = 'You won this round!';
+          g.resultTextB = 'Stranger won this round!';
+        } else {
+          g.winnerRole = 'B';
+          g.scoresB += 1;
+          g.resultTextB = 'You won this round!';
+          g.resultTextA = 'Stranger won this round!';
+        }
+      }
+      this.emitGameState(conv);
+      return;
+    }
+
+    if (g.type === 'number_guess') {
+      const num = Number(msg.pick);
+      if (!Number.isInteger(num) || num < 1 || num > 10) return;
+      if (myRole === 'A' && !g.pickA) g.pickA = String(num);
+      else if (myRole === 'B' && !g.pickB) g.pickB = String(num);
+      else return;
+
+      if (g.pickA && g.pickB) {
+        const lucky = 1 + Math.floor(Math.random() * 10);
+        g.luckyNumber = lucky;
+        g.status = 'finished';
+        const diffA = Math.abs(Number(g.pickA) - lucky);
+        const diffB = Math.abs(Number(g.pickB) - lucky);
+        if (diffA === diffB) {
+          g.winnerRole = 'draw';
+          g.draws += 1;
+          g.resultTextA = `Lucky number was ${lucky} — tie!`;
+          g.resultTextB = `Lucky number was ${lucky} — tie!`;
+        } else if (diffA < diffB) {
+          g.winnerRole = 'A';
+          g.scoresA += 1;
+          g.resultTextA = `Lucky number was ${lucky} — you were closer!`;
+          g.resultTextB = `Lucky number was ${lucky} — stranger was closer!`;
+        } else {
+          g.winnerRole = 'B';
+          g.scoresB += 1;
+          g.resultTextB = `Lucky number was ${lucky} — you were closer!`;
+          g.resultTextA = `Lucky number was ${lucky} — stranger was closer!`;
+        }
+      }
+      this.emitGameState(conv);
+      return;
+    }
+
+    if (g.type === 'would_you_rather') {
+      const pick = msg.pick === 'A' || msg.pick === 'B' ? msg.pick : '';
+      if (!pick) return;
+      if (myRole === 'A' && !g.pickA) g.pickA = pick;
+      else if (myRole === 'B' && !g.pickB) g.pickB = pick;
+      else return;
+
+      if (g.pickA && g.pickB) {
+        g.status = 'finished';
+        const same = g.pickA === g.pickB;
+        g.winnerRole = same ? 'draw' : null;
+        g.resultTextA = same ? 'You both picked the same!' : 'Different choices — talk about it!';
+        g.resultTextB = same ? 'You both picked the same!' : 'Different choices — talk about it!';
+      }
+      this.emitGameState(conv);
+    }
   }
 }

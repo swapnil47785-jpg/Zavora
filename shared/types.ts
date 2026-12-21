@@ -48,6 +48,65 @@ export interface SiteConfig {
   aiAssistantAvatar: string;
   aiAssistantGreeting: string;
   aiAssistantInstructions: string;
+  gamesEnabled: boolean;
+  gamesPremiumOnly: boolean;
+  icebreakersEnabled: boolean;
+  icebreakersPremiumOnly: boolean;
+  pollsEnabled: boolean;
+  pollsPremiumOnly: boolean;
+  chatGames: ChatGameItem[];
+  serverShutdown: boolean;
+  serverShutdownTitle: string;
+  serverShutdownMessage: string;
+  tickerEnabled: boolean;
+  tickerText: string;
+  tickerSpeed: 'slow' | 'normal' | 'fast';
+  voiceWarningEnabled: boolean;
+  adminAutoRecognize: boolean;
+}
+
+export type ChatGameType =
+  | 'tic_tac_toe'
+  | 'rps'
+  | 'number_guess'
+  | 'truth_or_dare'
+  | 'would_you_rather'
+  | 'custom_prompt';
+
+export interface ChatGameItem {
+  id: string;
+  title: string;
+  emoji: string;
+  description: string;
+  type: ChatGameType;
+  enabled: boolean;
+  premiumOnly: boolean;
+  prompts?: string[];
+}
+
+export interface ActiveGameState {
+  id: string;
+  gameId: string;
+  title: string;
+  emoji: string;
+  type: ChatGameType;
+  status: 'pending' | 'active' | 'finished';
+  initiatedByMe: boolean;
+  myRole: 'A' | 'B';
+  turn: 'A' | 'B' | null;
+  round: number;
+  scores: { me: number; stranger: number; draws: number };
+  board?: (null | 'A' | 'B')[];
+  winLine?: number[] | null;
+  myPick?: string | null;
+  partnerPicked?: boolean;
+  partnerPick?: string | null;
+  luckyNumber?: number | null;
+  promptText?: string;
+  optionA?: string;
+  optionB?: string;
+  roundResult?: 'win' | 'lose' | 'draw' | null;
+  resultText?: string;
 }
 
 export interface SubscriptionPlan {
@@ -116,7 +175,23 @@ export interface PublicBootstrap {
     | 'aiAssistantName'
     | 'aiAssistantAvatar'
     | 'aiAssistantGreeting'
+    | 'gamesEnabled'
+    | 'gamesPremiumOnly'
+    | 'icebreakersEnabled'
+    | 'icebreakersPremiumOnly'
+    | 'pollsEnabled'
+    | 'pollsPremiumOnly'
+    | 'chatGames'
+    | 'serverShutdown'
+    | 'serverShutdownTitle'
+    | 'serverShutdownMessage'
+    | 'tickerEnabled'
+    | 'tickerText'
+    | 'tickerSpeed'
+    | 'voiceWarningEnabled'
+    | 'adminAutoRecognize'
   >;
+  isAdmin?: boolean;
   visitorCountryCode: string;
   visitorCountryName: string;
   onlineCount: number;
@@ -326,3 +401,31 @@ export interface AiHelpSessionSummary {
 export interface AiHelpSessionDetail extends AiHelpSessionSummary {
   messages: AiHelpMessage[];
 }
+
+export interface PromoVideoScene {
+  durationSec: number;
+  headline: string;
+  subline: string;
+  badge: string;
+  visualType: 'hero' | 'chat' | 'games' | 'privacy' | 'cta';
+}
+
+export interface PromoVideoScript {
+  title: string;
+  totalDurationSec: number;
+  voiceoverBn: string;
+  ctaLabel: string;
+  scenes: PromoVideoScene[];
+}
+
+export interface AdminAiActionResult {
+  type:
+    | 'set_shutdown'
+    | 'set_ticker'
+    | 'update_theme'
+    | 'update_site_text'
+    | 'toggle_feature'
+    | 'generate_promo_video';
+  summary: string;
+}
+

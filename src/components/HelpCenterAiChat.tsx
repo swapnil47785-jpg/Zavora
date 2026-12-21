@@ -15,6 +15,39 @@ function getStoredSessionId(): string {
   }
 }
 
+const AI_AVATAR_STORAGE_KEY = 'zavora_ai_avatar';
+
+export function loadCachedAiAvatar(): string {
+  if (typeof window !== 'undefined') {
+    const serverAvatar = (window as unknown as { __ZAVORA_INITIAL_AI_AVATAR__?: unknown })
+      .__ZAVORA_INITIAL_AI_AVATAR__;
+    if (typeof serverAvatar === 'string') {
+      saveCachedAiAvatar(serverAvatar);
+      return serverAvatar;
+    }
+  }
+  try {
+    return localStorage.getItem(AI_AVATAR_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveCachedAiAvatar(avatar: string): void {
+  try {
+    if (avatar) {
+      localStorage.setItem(AI_AVATAR_STORAGE_KEY, avatar);
+    } else {
+      localStorage.removeItem(AI_AVATAR_STORAGE_KEY);
+    }
+    if (typeof window !== 'undefined') {
+      (window as unknown as { __ZAVORA_INITIAL_AI_AVATAR__?: string }).__ZAVORA_INITIAL_AI_AVATAR__ = avatar;
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function AiAvatar({
   src,
   name,
@@ -37,6 +70,9 @@ export function AiAvatar({
         alt={name}
         width={size}
         height={size}
+        loading="eager"
+        decoding="sync"
+        fetchPriority="high"
         onError={() => setBroken(true)}
         style={{ width: size, height: size }}
         className="rounded-full object-cover shrink-0 border border-[#DEE5E7] dark:border-[#22303B] bg-white dark:bg-[#121A21]"
@@ -58,7 +94,7 @@ export function HelpCenterAiChat({ config }: HelpCenterAiChatProps) {
   const [open, setOpen] = useState(true);
   const [session, setSession] = useState<AiHelpSessionDetail | null>(null);
   const [assistantName, setAssistantName] = useState(config.aiAssistantName || 'ZAVORA Assistant');
-  const [assistantAvatar, setAssistantAvatar] = useState(config.aiAssistantAvatar || '');
+  const [assistantAvatar, setAssistantAvatar] = useState(() => config.aiAssistantAvatar || loadCachedAiAvatar());
   const [greeting, setGreeting] = useState(
     config.aiAssistantGreeting ||
       'Hello! Ask me anything about chatting, safety, or subscriptions — and if you need admin action, I can forward your request for admin approval.'
@@ -74,7 +110,10 @@ export function HelpCenterAiChat({ config }: HelpCenterAiChatProps) {
 
   useEffect(() => {
     setAssistantName(config.aiAssistantName || 'ZAVORA Assistant');
-    setAssistantAvatar(config.aiAssistantAvatar || '');
+    if (typeof config.aiAssistantAvatar === 'string') {
+      setAssistantAvatar(config.aiAssistantAvatar);
+      saveCachedAiAvatar(config.aiAssistantAvatar);
+    }
     if (config.aiAssistantGreeting) setGreeting(config.aiAssistantGreeting);
   }, [config.aiAssistantName, config.aiAssistantAvatar, config.aiAssistantGreeting]);
 
@@ -96,7 +135,10 @@ export function HelpCenterAiChat({ config }: HelpCenterAiChatProps) {
       }>(res);
       if (data) {
         if (data.assistantName) setAssistantName(data.assistantName);
-        if (typeof data.assistantAvatar === 'string') setAssistantAvatar(data.assistantAvatar);
+        if (typeof data.assistantAvatar === 'string') {
+          setAssistantAvatar(data.assistantAvatar);
+          saveCachedAiAvatar(data.assistantAvatar);
+        }
         if (data.greeting) setGreeting(data.greeting);
         if (typeof data.geminiConfigured === 'boolean') setGeminiConfigured(data.geminiConfigured);
         if (data.session) setSession(data.session);

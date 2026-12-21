@@ -171,10 +171,31 @@ button.zavora-clicked,
   animation: zavora-ripple-expand 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes zavora-ticker-scroll {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.animate-zavora-ticker {
+  display: inline-flex;
+  white-space: nowrap;
+  will-change: transform;
+  animation: zavora-ticker-scroll var(--zavora-ticker-duration, 24s) linear infinite;
+}
+
+.animate-zavora-ticker:hover {
+  animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-zavora-breathe,
   .animate-zavora-enter,
   .animate-zavora-pop,
+  .animate-zavora-ticker,
   button.zavora-clicked,
   [role="button"].zavora-clicked,
   .zavora-ripple-circle {
@@ -185,3 +206,4 @@ button.zavora-clicked,
     transform: none;
   }
 }
+
