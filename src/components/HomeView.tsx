@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, Check, Crown, HelpCircle, Lock, Moon, Sun, Users } from 'lucide-react';
+import { ArrowRight, Check, Crown, HelpCircle, Lock, Moon, Share2, Sun, Users } from 'lucide-react';
 import type { MatchPreferences, NoticeItem, PublicBootstrap, PublicSubscriptionStatus } from '../../shared/types.js';
 import { BrandMark } from './BrandMark.js';
 import { InterestsModal } from './InterestsModal.js';
@@ -14,6 +14,7 @@ interface HomeViewProps {
   setPreferences: (prefs: MatchPreferences) => void;
   onGoBeforeStart: () => void;
   onNavigate: (route: string) => void;
+  onOpenShare?: () => void;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   adminPath: string;
@@ -33,6 +34,7 @@ export function HomeView({
   setPreferences,
   onGoBeforeStart,
   onNavigate,
+  onOpenShare,
   theme,
   onToggleTheme,
   adminPath,
@@ -82,6 +84,17 @@ export function HomeView({
           >
             <Crown className="w-3.5 h-3.5 text-[var(--zavora-accent)]" />
             <span>{subscription?.active ? 'Unlimited' : 'Upgrade'}</span>
+          </button>
+        )}
+        {onOpenShare && (
+          <button
+            type="button"
+            onClick={onOpenShare}
+            aria-label="Share website"
+            title="Share website"
+            className="w-10 h-10 rounded-full hover:bg-white/80 dark:hover:bg-[#121A21] text-[#53646B] dark:text-[#8B9FA9] hover:text-[#0D1B21] dark:hover:text-[#EDF3F5] inline-flex items-center justify-center transition-colors"
+          >
+            <Share2 className="w-4 h-4" />
           </button>
         )}
         <button
@@ -155,6 +168,20 @@ export function HomeView({
               <ArrowRight className="w-5 h-5" />
             </button>
           </div>
+
+          {/* Share Row */}
+          {onOpenShare && (
+            <div className="mt-3">
+              <button
+                type="button"
+                onClick={onOpenShare}
+                className="w-full h-10 px-4 rounded-full bg-[#F3F6F6] dark:bg-[#0A0F13] border border-[#DEE5E7] dark:border-[#22303B] hover:border-[var(--zavora-accent)] text-[#0D1B21] dark:text-[#EDF3F5] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <Share2 className="w-3.5 h-3.5 text-[var(--zavora-accent)]" />
+                Share site
+              </button>
+            </div>
+          )}
 
           {/* Zero History Assurance */}
           <div className="mt-7 flex flex-col items-center text-center">

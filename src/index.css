@@ -2,9 +2,9 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --zavora-accent: #0E6F78;
-  --zavora-accent-hover: #0A5860;
-  --zavora-accent-soft: rgba(14, 111, 120, 0.1);
+  --zavora-accent: #00F0FF;
+  --zavora-accent-hover: #00D5E4;
+  --zavora-accent-soft: rgba(0, 240, 255, 0.12);
   --zavora-canvas: #F3F6F6;
   --zavora-dot: #CFD8DA;
   --zavora-surface: #FFFFFF;
@@ -15,9 +15,9 @@
 }
 
 .dark {
-  --zavora-accent: #2FA8B2;
-  --zavora-accent-hover: #42BDC7;
-  --zavora-accent-soft: rgba(47, 168, 178, 0.16);
+  --zavora-accent: #00E5F5;
+  --zavora-accent-hover: #33EEFF;
+  --zavora-accent-soft: rgba(0, 229, 245, 0.16);
   --zavora-canvas: #0A0F13;
   --zavora-dot: #1C2730;
   --zavora-surface: #121A21;

@@ -6,8 +6,8 @@ export interface ThemePalette {
 
 export const DEFAULT_PALETTE: ThemePalette = {
   defaultTheme: 'light',
-  accentColor: '#0E6F78',
-  accentColorDark: '#2FA8B2',
+  accentColor: '#00F0FF',
+  accentColorDark: '#00E5F5',
 };
 
 const PALETTE_STORAGE_KEY = 'zavora_palette';

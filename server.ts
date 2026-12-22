@@ -3,6 +3,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
 import type { AdminStatsSummary, NoticeItem, SiteConfig } from './shared/types.js';
 import { db } from './server/db.js';
@@ -137,8 +138,114 @@ function publicConfigView(config: SiteConfig) {
     tickerSpeed: config.tickerSpeed || 'normal',
     voiceWarningEnabled: config.voiceWarningEnabled !== false,
     adminAutoRecognize: config.adminAutoRecognize !== false,
+    playableGamesEnabled: config.playableGamesEnabled !== false,
+    playableGamesPremiumOnly: Boolean(config.playableGamesPremiumOnly),
+    shareEnabled: config.shareEnabled !== false,
+    shareLinkUrl: config.shareLinkUrl || '',
+    sharePreviewTitle: config.sharePreviewTitle || '',
+    sharePreviewDescription: config.sharePreviewDescription || '',
+    sharePreviewImage: config.sharePreviewImage || '',
+    shareVoiceText: config.shareVoiceText || '',
+    shareReminderEnabled: config.shareReminderEnabled !== false,
+    shareReminderThreshold: Number(config.shareReminderThreshold || 8),
   };
 }
+
+const SHARE_UPLOAD_DIR = path.resolve('./uploads/share');
+if (!fs.existsSync(SHARE_UPLOAD_DIR)) {
+  fs.mkdirSync(SHARE_UPLOAD_DIR, { recursive: true });
+}
+
+function getUploadedShareImageFile(): { path: string; mime: string } | null {
+  try {
+    const files = fs.readdirSync(SHARE_UPLOAD_DIR);
+    const match = files.find((f) => /^preview\.(png|jpg|jpeg|webp)$/i.test(f));
+    if (!match) return null;
+    const ext = path.extname(match).toLowerCase();
+    const mime =
+      ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    return { path: path.join(SHARE_UPLOAD_DIR, match), mime };
+  } catch {
+    return null;
+  }
+}
+
+function clearUploadedShareImages(): void {
+  try {
+    for (const f of fs.readdirSync(SHARE_UPLOAD_DIR)) {
+      if (/^preview\.(png|jpg|jpeg|webp)$/i.test(f)) {
+        fs.unlinkSync(path.join(SHARE_UPLOAD_DIR, f));
+      }
+    }
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+function escapeHtmlAttr(val: string): string {
+  return String(val || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function resolvePublicOrigin(req: Request): string {
+  const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\//i.test(envUrl)) return envUrl;
+  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+  const proto = protoHeader === 'http' ? 'http' : 'https';
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+    .split(',')[0]
+    .trim();
+  if (!hostHeader) return '';
+  return `${proto}://${hostHeader}`;
+}
+
+const GAMES_UPLOAD_DIR = path.resolve('./uploads/games');
+if (!fs.existsSync(GAMES_UPLOAD_DIR)) {
+  fs.mkdirSync(GAMES_UPLOAD_DIR, { recursive: true });
+}
+
+function resolveSafeGamePath(storedFilename: string): string | null {
+  if (!storedFilename) return null;
+  const safeName = path.basename(storedFilename);
+  if (safeName !== storedFilename || !/^[a-zA-Z0-9._-]+$/.test(safeName)) return null;
+  const full = path.resolve(GAMES_UPLOAD_DIR, safeName);
+  if (!full.startsWith(GAMES_UPLOAD_DIR + path.sep)) return null;
+  return full;
+}
+
+function decodeHeaderValue(raw: unknown, fallback = ''): string {
+  if (typeof raw !== 'string') return fallback;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function getDeviceHashFromRequest(req: Request): string {
+  const cookieDevice = parseCookieValue(req.headers.cookie, 'zavora_did') || '';
+  if (/^[a-zA-Z0-9_-]{16,96}$/.test(cookieDevice)) {
+    return hashIdentifier(`dev:${cookieDevice}`);
+  }
+  return '';
+}
+
+function canAccessPremiumGame(config: SiteConfig, deviceHash: string, gamePremiumOnly: boolean): boolean {
+  if (!config.subscriptionEnabled) return true;
+  if (!config.playableGamesPremiumOnly && !gamePremiumOnly) return true;
+  if (!deviceHash) return false;
+  if (db.isAdminBypassDevice(deviceHash)) return true;
+  return db.getSubscriptionStatus(deviceHash).active;
+}
+
+// In-memory cache for the unified sweet female share reminder voice ('Kore')
+let cachedShareVoice: { siteName: string; text: string; audioBase64: string; mimeType: string; cachedAt: number } | null = null;
 
 // ==========================================
 // PUBLIC API ROUTES
@@ -199,22 +306,93 @@ function injectInitialPresence(html: string, req: Request, res: Response): strin
   const cfg = db.getConfig();
   const initialPalette = {
     defaultTheme: cfg.defaultTheme === 'dark' ? 'dark' : 'light',
-    accentColor: sanitizeHexColor(cfg.accentColor, '#0E6F78'),
-    accentColorDark: sanitizeHexColor(cfg.accentColorDark, '#2FA8B2'),
+    accentColor: sanitizeHexColor(cfg.accentColor, '#00F0FF'),
+    accentColorDark: sanitizeHexColor(cfg.accentColorDark, '#00E5F5'),
     updatedAt: db.getConfigUpdatedAt(),
   };
   const safeAvatar = sanitizeAiAvatar(cfg.aiAssistantAvatar || '');
   const safeJson = JSON.stringify(initialPalette).replace(/</g, '\\u003c');
   const safeAvatarJson = JSON.stringify(safeAvatar).replace(/</g, '\\u003c');
   const script = `<script>window.__ZAVORA_INITIAL_ONLINE__=${online};window.__ZAVORA_INITIAL_PALETTE__=${safeJson};window.__ZAVORA_INITIAL_AI_AVATAR__=${safeAvatarJson};</script>`;
-  // Insert BEFORE any inline theme script in <head> so first paint uses the exact DB-saved palette and AI avatar
-  if (html.includes('<script>')) {
-    return html.replace('<script>', `${script}\n    <script>`);
+
+  // Inject dynamic Facebook / Messenger / Twitter OpenGraph tags server-side (crawlers do not execute JS)
+  const origin = resolvePublicOrigin(req);
+  const siteName = cfg.siteName || 'ZAVORA';
+  const ogTitle =
+    (cfg.sharePreviewTitle || '').trim() ||
+    `${siteName} — Anonymous Chat & Live 2-Player Games`;
+  const ogDesc =
+    (cfg.sharePreviewDescription || '').trim() ||
+    'Talk to one random stranger instantly. Text only, no signup, zero chat history, and live 2-player games directly inside chat.';
+  const rawShareLink = sanitizeUrl((cfg.shareLinkUrl || '').trim());
+  const ogUrl =
+    rawShareLink && /^https?:\/\//i.test(rawShareLink)
+      ? rawShareLink
+      : origin
+        ? `${origin}/`
+        : '';
+  const rawImg = sanitizeUrl((cfg.sharePreviewImage || '').trim());
+  const ogImage = rawImg
+    ? /^https?:\/\//i.test(rawImg)
+      ? rawImg
+      : origin
+        ? `${origin}${rawImg.startsWith('/') ? '' : '/'}${rawImg}`
+        : rawImg
+    : origin
+      ? `${origin}/og-preview.jpg`
+      : '/og-preview.jpg';
+
+  const socialMeta = [
+    `<title>${escapeHtmlAttr(ogTitle)}</title>`,
+    `<meta name="description" content="${escapeHtmlAttr(ogDesc)}" />`,
+    `<meta property="og:site_name" content="${escapeHtmlAttr(siteName)}" />`,
+    `<meta property="og:type" content="website" />`,
+    `<meta property="og:title" content="${escapeHtmlAttr(ogTitle)}" />`,
+    `<meta property="og:description" content="${escapeHtmlAttr(ogDesc)}" />`,
+    ogUrl ? `<meta property="og:url" content="${escapeHtmlAttr(ogUrl)}" />` : '',
+    ogUrl ? `<link rel="canonical" href="${escapeHtmlAttr(ogUrl)}" />` : '',
+    `<meta property="og:image" content="${escapeHtmlAttr(ogImage)}" />`,
+    ogImage.startsWith('https://')
+      ? `<meta property="og:image:secure_url" content="${escapeHtmlAttr(ogImage)}" />`
+      : '',
+    `<meta property="og:image:width" content="1200" />`,
+    `<meta property="og:image:height" content="630" />`,
+    `<meta property="og:image:alt" content="${escapeHtmlAttr(ogTitle)}" />`,
+    `<meta name="twitter:card" content="summary_large_image" />`,
+    `<meta name="twitter:title" content="${escapeHtmlAttr(ogTitle)}" />`,
+    `<meta name="twitter:description" content="${escapeHtmlAttr(ogDesc)}" />`,
+    `<meta name="twitter:image" content="${escapeHtmlAttr(ogImage)}" />`,
+    `<script type="application/ld+json">${JSON.stringify({
+      '@context': 'https://schema.org',
+      '@type': 'WebApplication',
+      name: siteName,
+      url: ogUrl || undefined,
+      applicationCategory: 'SocialNetworkingApplication',
+      operatingSystem: 'All',
+      description: ogDesc,
+      image: ogImage,
+      offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+    }).replace(/</g, '\\u003c')}</script>`,
+  ]
+    .filter(Boolean)
+    .join('\n    ');
+
+  let out = html
+    .replace(/<title>[\s\S]*?<\/title>/i, '')
+    .replace(/<meta\s+name=["']description["'][^>]*>\s*/gi, '')
+    .replace(/<meta\s+property=["']og:[^"']+["'][^>]*>\s*/gi, '')
+    .replace(/<meta\s+name=["']twitter:[^"']+["'][^>]*>\s*/gi, '')
+    .replace(/<link\s+rel=["']canonical["'][^>]*>\s*/gi, '')
+    .replace(/<script\s+type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>\s*/gi, '');
+
+  // Insert dynamic meta + initial state script before inline theme script so first paint and social crawlers both get live DB values
+  if (out.includes('<script>')) {
+    return out.replace('<script>', `${socialMeta}\n    ${script}\n    <script>`);
   }
-  if (html.includes('</head>')) {
-    return html.replace('</head>', `${script}\n  </head>`);
+  if (out.includes('</head>')) {
+    return out.replace('</head>', `${socialMeta}\n    ${script}\n  </head>`);
   }
-  return `${script}${html}`;
+  return `${socialMeta}${script}${out}`;
 }
 
 app.post('/api/public/bootstrap', (req, res) => {
@@ -256,6 +434,7 @@ app.post('/api/public/bootstrap', (req, res) => {
     : db.getActiveBan({ sessionId, ipHash, visitorHash, deviceHash });
   const subscription = db.getSubscriptionStatus(deviceHash);
   const isAdmin = db.isAdminBypassDevice(deviceHash);
+  const publicStats = db.getPublicStats();
 
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
@@ -267,6 +446,7 @@ app.post('/api/public/bootstrap', (req, res) => {
     visitorCountryName: country.name,
     ...realtime.getLiveCountsIncludingDevice(deviceHash),
     strangersOnlineCount: realtime.getOtherOnlineCount(deviceHash),
+    ...publicStats,
     notices,
     ban,
     subscription,
@@ -359,6 +539,220 @@ app.post('/api/public/subscribe', (req, res) => {
 
 app.get('/api/public/notices', (_req, res) => {
   res.json({ notices: db.getActiveNotices() });
+});
+
+app.get('/api/public/stats', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ...realtime.getLiveCounts(),
+    ...db.getPublicStats(),
+  });
+});
+
+app.get('/api/public/games', (req, res) => {
+  const config = db.getConfig();
+  if (config.playableGamesEnabled === false) {
+    res.json({ enabled: false, games: [] });
+    return;
+  }
+  const deviceHash = getDeviceHashFromRequest(req);
+  const rows = db.listUploadedGames(false);
+  const games = rows.map((g) => {
+    const unlocked = canAccessPremiumGame(config, deviceHash, g.premiumOnly);
+    return {
+      id: g.id,
+      title: g.title,
+      emoji: g.emoji,
+      description: g.description,
+      kind: g.kind,
+      fileUrl: unlocked ? g.fileUrl : '',
+      fileSizeBytes: g.fileSizeBytes,
+      downloadCount: g.downloadCount,
+      enabled: g.enabled,
+      premiumOnly: g.premiumOnly || Boolean(config.subscriptionEnabled && config.playableGamesPremiumOnly),
+      locked: !unlocked,
+      createdAt: g.createdAt,
+      updatedAt: g.updatedAt,
+    };
+  });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ enabled: true, games });
+});
+
+app.get('/api/public/games/:id/file', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const config = db.getConfig();
+  if (config.playableGamesEnabled === false) {
+    res.status(404).send('Games are currently disabled.');
+    return;
+  }
+  const game = db.getUploadedGame(id);
+  if (!game || !game.enabled) {
+    res.status(404).send('Game not found.');
+    return;
+  }
+  const deviceHash = getDeviceHashFromRequest(req);
+  if (!canAccessPremiumGame(config, deviceHash, game.premiumOnly)) {
+    res.status(403).send('Active subscription required to access this game.');
+    return;
+  }
+  if (game.kind === 'url') {
+    const safeUrl = sanitizeUrl(game.externalUrl);
+    if (!safeUrl) {
+      res.status(404).send('Invalid game URL.');
+      return;
+    }
+    db.incrementUploadedGameDownload(game.id);
+    res.redirect(302, safeUrl);
+    return;
+  }
+  const safePath = resolveSafeGamePath(game.storedFilename);
+  if (!safePath || !fs.existsSync(safePath)) {
+    res.status(404).send('Game file not found on server.');
+    return;
+  }
+
+  db.incrementUploadedGameDownload(game.id);
+  if (game.kind === 'html') {
+    // Isolate uploaded HTML5 game inside a strict sandbox so it cannot read app cookies/localStorage/DOM
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader(
+      'Content-Security-Policy',
+      "sandbox allow-scripts allow-pointer-lock allow-popups; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https:;"
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    fs.createReadStream(safePath).pipe(res);
+    return;
+  }
+
+  // Public APK downloads are disabled; web browsers cannot run Android .apk binaries directly.
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(403).send(
+    'Direct APK download is disabled. Android .apk files cannot run natively inside a web browser — upload an HTML5 (.html) game or Web Game URL to play directly inside chat.'
+  );
+});
+
+app.get('/api/public/share-image', (_req, res) => {
+  const uploaded = getUploadedShareImageFile();
+  if (uploaded && fs.existsSync(uploaded.path)) {
+    res.setHeader('Content-Type', uploaded.mime);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    fs.createReadStream(uploaded.path).pipe(res);
+    return;
+  }
+  const fallbackPublic = path.resolve('./public/og-preview.jpg');
+  if (fs.existsSync(fallbackPublic)) {
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    fs.createReadStream(fallbackPublic).pipe(res);
+    return;
+  }
+  res.status(404).end();
+});
+
+app.post(
+  '/api/admin/share-preview/image',
+  requireAdmin,
+  express.raw({ type: ['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'], limit: '6mb' }),
+  (req: AdminAuthedRequest, res) => {
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length < 32) {
+      res.status(400).json({ error: 'Please select a valid PNG, JPG, or WebP image.' });
+      return;
+    }
+    if (buf.length > 5 * 1024 * 1024) {
+      res.status(413).json({ error: 'Preview image must be under 5 MB.' });
+      return;
+    }
+    // Verify image signature bytes so arbitrary files cannot be uploaded
+    const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    const isJpg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isWebp =
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP';
+    const ext = isPng ? 'png' : isWebp ? 'webp' : isJpg ? 'jpg' : null;
+    if (!ext) {
+      res.status(400).json({ error: 'Only PNG, JPG, or WebP images are allowed.' });
+      return;
+    }
+
+    clearUploadedShareImages();
+    const target = path.join(SHARE_UPLOAD_DIR, `preview.${ext}`);
+    fs.writeFileSync(target, buf);
+    const imageUrl = `/api/public/share-image?v=${Date.now()}`;
+    const updated = db.updateConfig({ sharePreviewImage: imageUrl });
+    db.logAudit(req.admin!.username, 'share.image.updated', 'site_config', '1', `Uploaded ${ext.toUpperCase()} preview`);
+    realtime.broadcastConfigAndNotices();
+    res.json({ config: updated, imageUrl });
+  }
+);
+
+app.delete('/api/admin/share-preview/image', requireAdmin, (req: AdminAuthedRequest, res) => {
+  clearUploadedShareImages();
+  const updated = db.updateConfig({ sharePreviewImage: '' });
+  db.logAudit(req.admin!.username, 'share.image.removed', 'site_config', '1', 'Reset to default preview image');
+  realtime.broadcastConfigAndNotices();
+  res.json({ config: updated });
+});
+
+app.post('/api/public/share-voice', async (req, res) => {
+  const ipHash = hashIdentifier(extractClientIp(req));
+  const rate = checkRateLimit(`sharevoice:${ipHash}`, 12, 60_000);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'Too many requests.' });
+    return;
+  }
+  const config = db.getConfig();
+  const siteName = config.siteName || 'ZAVORA';
+  const defaultShareText = `হাই বন্ধু! ${siteName}-এ চ্যাট করে আর গেম খেলে নিশ্চয়ই অনেক ভালো লাগছে? প্লিজ আমাদের ওয়েবসাইটের লিংকটা তোমার বন্ধুদের সাথে ফেসবুক বা মেসেঞ্জারে শেয়ার করে দাও না, যেন আরও নতুন বন্ধু আমাদের সাথে যোগ দিতে পারে!`;
+  const shareText = (config.shareVoiceText || '').trim() || defaultShareText;
+
+  if (
+    cachedShareVoice &&
+    cachedShareVoice.siteName === siteName &&
+    cachedShareVoice.text === shareText &&
+    Date.now() - cachedShareVoice.cachedAt < 24 * 3600_000
+  ) {
+    res.json({
+      text: cachedShareVoice.text,
+      audioBase64: cachedShareVoice.audioBase64,
+      mimeType: cachedShareVoice.mimeType,
+      cached: true,
+    });
+    return;
+  }
+
+  if (!isGeminiConfigured()) {
+    res.json({ text: shareText, audioBase64: null, mimeType: 'audio/wav', fallback: true });
+    return;
+  }
+
+  try {
+    // Exact same sweet female voice ('Kore') used in safety ban warnings
+    const audio = await synthesizeCuteFemaleVoice({
+      text: shareText,
+      language: 'bn',
+      tone: 'sweet',
+    });
+    cachedShareVoice = {
+      siteName,
+      text: shareText,
+      audioBase64: audio.audioBase64,
+      mimeType: audio.mimeType,
+      cachedAt: Date.now(),
+    };
+    res.json({
+      text: shareText,
+      audioBase64: audio.audioBase64,
+      mimeType: audio.mimeType,
+    });
+  } catch {
+    res.json({ text: shareText, audioBase64: null, mimeType: 'audio/wav', fallback: true });
+  }
 });
 
 app.post('/api/public/appeals', (req, res) => {
@@ -772,9 +1166,9 @@ app.put('/api/admin/config', requireAdmin, (req: AdminAuthedRequest, res) => {
       : {}),
     ...(typeof body.logoUrl === 'string' ? { logoUrl: sanitizeUrl(body.logoUrl) } : {}),
     ...(body.defaultTheme === 'light' || body.defaultTheme === 'dark' ? { defaultTheme: body.defaultTheme } : {}),
-    ...(typeof body.accentColor === 'string' ? { accentColor: sanitizeHexColor(body.accentColor, '#0E6F78') } : {}),
+    ...(typeof body.accentColor === 'string' ? { accentColor: sanitizeHexColor(body.accentColor, '#00F0FF') } : {}),
     ...(typeof body.accentColorDark === 'string'
-      ? { accentColorDark: sanitizeHexColor(body.accentColorDark, '#2FA8B2') }
+      ? { accentColorDark: sanitizeHexColor(body.accentColorDark, '#00E5F5') }
       : {}),
     ...(typeof body.heroHeadline === 'string' ? { heroHeadline: body.heroHeadline.trim().slice(0, 140) } : {}),
     ...(typeof body.heroSubheadline === 'string' ? { heroSubheadline: body.heroSubheadline.trim().slice(0, 320) } : {}),
@@ -877,7 +1271,55 @@ app.put('/api/admin/config', requireAdmin, (req: AdminAuthedRequest, res) => {
     ...(typeof body.adminProfileNotes === 'string'
       ? { adminProfileNotes: body.adminProfileNotes.trim().slice(0, 1200) }
       : {}),
+    ...(typeof body.playableGamesEnabled === 'boolean'
+      ? { playableGamesEnabled: body.playableGamesEnabled }
+      : {}),
+    ...(typeof body.playableGamesPremiumOnly === 'boolean'
+      ? { playableGamesPremiumOnly: body.playableGamesPremiumOnly }
+      : {}),
+    ...(typeof body.shareEnabled === 'boolean' ? { shareEnabled: body.shareEnabled } : {}),
+    ...(typeof body.shareLinkUrl === 'string'
+      ? { shareLinkUrl: body.shareLinkUrl.trim() ? sanitizeUrl(body.shareLinkUrl.trim()).slice(0, 400) : '' }
+      : {}),
+    ...(typeof body.sharePreviewTitle === 'string'
+      ? { sharePreviewTitle: body.sharePreviewTitle.trim().slice(0, 90) }
+      : {}),
+    ...(typeof body.sharePreviewDescription === 'string'
+      ? { sharePreviewDescription: body.sharePreviewDescription.trim().slice(0, 220) }
+      : {}),
+    ...(typeof body.sharePreviewImage === 'string'
+      ? {
+          sharePreviewImage: body.sharePreviewImage.trim()
+            ? sanitizeUrl(body.sharePreviewImage.trim()).slice(0, 400)
+            : '',
+        }
+      : {}),
+    ...(typeof body.shareVoiceText === 'string'
+      ? { shareVoiceText: body.shareVoiceText.trim().slice(0, 400) }
+      : {}),
+    ...(typeof body.shareReminderEnabled === 'boolean'
+      ? { shareReminderEnabled: body.shareReminderEnabled }
+      : {}),
+    ...(body.shareReminderThreshold !== undefined
+      ? { shareReminderThreshold: Number(body.shareReminderThreshold) }
+      : {}),
+    ...(typeof body.adminChatName === 'string'
+      ? { adminChatName: body.adminChatName.trim().slice(0, 40) }
+      : {}),
+    ...(typeof body.adminChatShowName === 'boolean'
+      ? { adminChatShowName: body.adminChatShowName }
+      : {}),
+    ...(typeof body.adminChatShowVerified === 'boolean'
+      ? { adminChatShowVerified: body.adminChatShowVerified }
+      : {}),
+    ...(typeof body.adminChatShowAvatar === 'boolean'
+      ? { adminChatShowAvatar: body.adminChatShowAvatar }
+      : {}),
   };
+
+  if (typeof safePatch.shareVoiceText === 'string' || typeof safePatch.siteName === 'string') {
+    cachedShareVoice = null;
+  }
 
   const updated = db.updateConfig(safePatch);
   db.logAudit(
@@ -888,6 +1330,7 @@ app.put('/api/admin/config', requireAdmin, (req: AdminAuthedRequest, res) => {
     `Keys: ${Object.keys(safePatch).join(', ')}`
   );
   realtime.broadcastConfigAndNotices();
+  realtime.updateActiveAdminPartners();
   res.json({ config: updated });
 });
 
@@ -1463,7 +1906,8 @@ app.post('/api/admin/ai/assistant', requireAdmin, async (req: AdminAuthedRequest
 
     let audioBase64 = '';
     let mimeType = 'audio/wav';
-    if (wantVoice && result.reply) {
+    const deferVoice = Boolean(req.body?.deferVoice);
+    if (wantVoice && !deferVoice && result.reply) {
       try {
         const hasBn = /[\u0980-\u09FF]/.test(result.reply);
         const audio = await synthesizeCuteFemaleVoice({
@@ -1539,7 +1983,8 @@ app.post('/api/admin/private-ai/daily-report', requireAdmin, async (req: AdminAu
 
   let audioBase64 = '';
   let mimeType = 'audio/wav';
-  if (wantVoice && reportText) {
+  const deferVoice = Boolean(req.body?.deferVoice);
+  if (wantVoice && !deferVoice && reportText) {
     try {
       const audio = await synthesizeCuteFemaleVoice({
         text: reportText,
@@ -1625,7 +2070,8 @@ app.post('/api/admin/private-ai/message', requireAdmin, async (req: AdminAuthedR
 
     let audioBase64 = '';
     let mimeType = 'audio/wav';
-    if (wantVoice && result.reply) {
+    const deferVoice = Boolean(req.body?.deferVoice);
+    if (wantVoice && !deferVoice && result.reply) {
       try {
         const hasBn = /[\u0980-\u09FF]/.test(result.reply);
         const audio = await synthesizeCuteFemaleVoice({
@@ -1682,6 +2128,354 @@ app.post('/api/admin/ai/avatar', requireAdmin, (req: AdminAuthedRequest, res) =>
   res.json({ config: updated });
 });
 
+app.post('/api/admin/chat-profile/avatar', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const raw = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+  if (!raw.trim()) {
+    const updated = db.updateConfig({ adminChatAvatar: '' });
+    db.logAudit(req.admin!.username, 'admin.chat_avatar.removed', 'site_config', '1', '');
+    realtime.updateActiveAdminPartners();
+    res.json({ config: updated });
+    return;
+  }
+  const safe = sanitizeAiAvatar(raw);
+  if (!safe) {
+    res.status(400).json({ error: 'Invalid image file or image too large (max ~450 KB).' });
+    return;
+  }
+  const updated = db.updateConfig({ adminChatAvatar: safe });
+  db.logAudit(req.admin!.username, 'admin.chat_avatar.updated', 'site_config', '1', 'Gallery upload');
+  realtime.updateActiveAdminPartners();
+  res.json({ config: updated });
+});
+
+// ==========================================
+// ADMIN UPLOADED GAMES (APK / HTML5 / WEB URL)
+// ==========================================
+
+app.get('/api/admin/games', requireAdmin, (_req, res) => {
+  res.json({
+    games: db.listUploadedGames(true).map(({ storedFilename: _s, ...pub }) => pub),
+  });
+});
+
+app.post(
+  '/api/admin/games/upload',
+  requireAdmin,
+  express.raw({ type: 'application/octet-stream', limit: '65mb' }),
+  (req: AdminAuthedRequest, res) => {
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      res.status(400).json({ error: 'No game file uploaded.' });
+      return;
+    }
+    const rawFilename = decodeHeaderValue(req.headers['x-game-filename'], '').trim();
+    const ext = path.extname(rawFilename).toLowerCase();
+    const headerKind = decodeHeaderValue(req.headers['x-game-kind'], '').toLowerCase();
+    const kind: 'apk' | 'html' | null =
+      ext === '.apk' || headerKind === 'apk'
+        ? ext === '.apk'
+          ? 'apk'
+          : null
+        : ext === '.html' || ext === '.htm' || headerKind === 'html'
+          ? ext === '.html' || ext === '.htm'
+            ? 'html'
+            : null
+          : null;
+
+    if (!kind) {
+      res.status(400).json({ error: 'Only .apk (Android) or .html (in-browser web game) files are allowed.' });
+      return;
+    }
+
+    const maxBytes = kind === 'apk' ? 60 * 1024 * 1024 : 5 * 1024 * 1024;
+    if (buf.length > maxBytes) {
+      res.status(413).json({
+        error: kind === 'apk' ? 'APK file exceeds 60 MB limit.' : 'HTML5 game exceeds 5 MB limit.',
+      });
+      return;
+    }
+
+    const title = decodeHeaderValue(req.headers['x-game-title'], '')
+      .trim()
+      .slice(0, 64) || rawFilename.replace(/\.[^.]+$/, '').slice(0, 64) || 'Uploaded Game';
+    const emoji = decodeHeaderValue(req.headers['x-game-emoji'], '🎮').trim().slice(0, 8) || '🎮';
+    const description = decodeHeaderValue(req.headers['x-game-description'], '').trim().slice(0, 200);
+    const premiumOnly = decodeHeaderValue(req.headers['x-game-premium'], '0') === '1';
+    const enabled = decodeHeaderValue(req.headers['x-game-enabled'], '1') !== '0';
+
+    const storedFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${kind}`;
+    const targetPath = resolveSafeGamePath(storedFilename);
+    if (!targetPath) {
+      res.status(500).json({ error: 'Invalid upload destination.' });
+      return;
+    }
+
+    try {
+      fs.writeFileSync(targetPath, buf);
+    } catch {
+      res.status(500).json({ error: 'Could not save uploaded game file.' });
+      return;
+    }
+
+    const created = db.createUploadedGame({
+      title,
+      emoji,
+      description,
+      kind,
+      storedFilename,
+      fileSizeBytes: buf.length,
+      enabled,
+      premiumOnly,
+    });
+    db.logAudit(req.admin!.username, 'game.uploaded', 'uploaded_game', created.id, `${kind.toUpperCase()}: ${title}`);
+    realtime.broadcastConfigAndNotices();
+    const { storedFilename: _s, ...pub } = created;
+    res.status(201).json({ game: pub });
+  }
+);
+
+function isSafePublicGameHost(hostname: string): boolean {
+  const host = (hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost')
+  ) {
+    return false;
+  }
+  if (/^127\./.test(host) || /^10\./.test(host) || /^169\.254\./.test(host) || /^192\.168\./.test(host)) {
+    return false;
+  }
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) return false;
+  if (/^fc00:|^fd[0-9a-f]{2}:|^fe80:/i.test(host)) return false;
+  return true;
+}
+
+function extractGameUrl(raw: string): string {
+  let text = String(raw || '').trim();
+  if (!text) return '';
+  // If user pasted an HTML <iframe> embed snippet, pull out its src attribute automatically
+  const iframeMatch = text.match(/<iframe[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+  if (iframeMatch) {
+    text = (iframeMatch[1] || iframeMatch[2] || iframeMatch[3] || '').trim();
+  }
+  // Decode basic HTML entities often present in embed codes
+  text = text.replace(/&amp;/gi, '&');
+  if (text.startsWith('//')) {
+    text = `https:${text}`;
+  } else if (!/^https?:\/\//i.test(text) && /^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(text)) {
+    text = `https://${text}`;
+  }
+  const safe = sanitizeUrl(text);
+  if (!safe || safe.startsWith('/')) return '';
+  try {
+    const parsed = new URL(safe);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    if (!isSafePublicGameHost(parsed.hostname)) return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+async function checkGameUrlEmbeddable(rawUrl: string): Promise<{
+  finalUrl: string;
+  embeddable: boolean;
+  reason: string;
+  extractedTitle: string;
+}> {
+  const cleanUrl = extractGameUrl(rawUrl);
+  if (!cleanUrl) {
+    return {
+      finalUrl: '',
+      embeddable: false,
+      reason: 'Please enter a valid public https:// game URL or <iframe> embed code.',
+      extractedTitle: '',
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const resp = await fetch(cleanUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; ZavoraEmbedCheck/1.0)',
+        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
+      },
+    });
+    const finalUrl = extractGameUrl(resp.url || cleanUrl) || cleanUrl;
+    const xfo = (resp.headers.get('x-frame-options') || '').toLowerCase();
+    const csp = (resp.headers.get('content-security-policy') || '').toLowerCase();
+    let blockedByHeader = '';
+    if (xfo.includes('deny') || xfo.includes('sameorigin')) {
+      blockedByHeader = `X-Frame-Options: ${xfo.toUpperCase()}`;
+    } else if (/frame-ancestors\s+([^;]+)/i.test(csp)) {
+      const m = csp.match(/frame-ancestors\s+([^;]+)/i);
+      const val = (m?.[1] || '').trim();
+      if (val && !val.includes('*') && (val.includes("'none'") || val.includes("'self'"))) {
+        blockedByHeader = 'Site policy blocks iframe embedding';
+      }
+    }
+
+    let extractedTitle = '';
+    let snippet = '';
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') && resp.body) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8', { fatal: false });
+      let bytes = 0;
+      while (bytes < 48_000) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        bytes += value.byteLength;
+        snippet += decoder.decode(value, { stream: true });
+      }
+      reader.cancel().catch(() => {});
+      const ogTitle = snippet.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']{1,80})["']/i);
+      const docTitle = snippet.match(/<title[^>]*>([^<]{1,80})<\/title>/i);
+      extractedTitle = (ogTitle?.[1] || docTitle?.[1] || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+    }
+
+    if (blockedByHeader) {
+      return {
+        finalUrl,
+        embeddable: false,
+        reason: `${blockedByHeader} — users can still launch it using the open-in-new-tab button.`,
+        extractedTitle,
+      };
+    }
+
+    return {
+      finalUrl,
+      embeddable: true,
+      reason: 'Ready to play directly inside chat!',
+      extractedTitle,
+    };
+  } catch {
+    return {
+      finalUrl: cleanUrl,
+      embeddable: true,
+      reason: 'Saved (could not verify headers automatically — test inside chat after adding).',
+      extractedTitle: '',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.post('/api/admin/games/check-url', requireAdmin, async (req: AdminAuthedRequest, res) => {
+  const raw = String(req.body?.url || '').trim();
+  if (!raw) {
+    res.status(400).json({ error: 'Paste a game URL or <iframe> embed code first.' });
+    return;
+  }
+  const result = await checkGameUrlEmbeddable(raw);
+  if (!result.finalUrl) {
+    res.status(400).json({ error: result.reason });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/admin/games/url', requireAdmin, async (req: AdminAuthedRequest, res) => {
+  const rawInput = String(req.body?.url || '').trim();
+  const safeUrl = extractGameUrl(rawInput);
+  if (!safeUrl) {
+    res.status(400).json({ error: 'Enter a valid public https:// game URL or <iframe> embed code.' });
+    return;
+  }
+
+  let title = String(req.body?.title || '').trim().slice(0, 64);
+  const emoji = String(req.body?.emoji || '🎮').trim().slice(0, 8) || '🎮';
+  const description = String(req.body?.description || '').trim().slice(0, 200);
+  const premiumOnly = Boolean(req.body?.premiumOnly);
+  const enabled = req.body?.enabled !== false;
+
+  const embedCheck = await checkGameUrlEmbeddable(safeUrl);
+  const resolvedUrl = embedCheck.finalUrl || safeUrl;
+  if (!title) {
+    title = embedCheck.extractedTitle || (() => {
+      try {
+        return new URL(resolvedUrl).hostname.replace(/^www\./, '').slice(0, 48);
+      } catch {
+        return 'Web Game';
+      }
+    })();
+  }
+
+  const created = db.createUploadedGame({
+    title,
+    emoji,
+    description,
+    kind: 'url',
+    externalUrl: resolvedUrl,
+    fileSizeBytes: 0,
+    enabled,
+    premiumOnly,
+  });
+  db.logAudit(req.admin!.username, 'game.url.added', 'uploaded_game', created.id, title);
+  realtime.broadcastConfigAndNotices();
+  const { storedFilename: _s, ...pub } = created;
+  res.status(201).json({ game: pub, embedCheck });
+});
+
+app.patch('/api/admin/games/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id || '').trim();
+  const body = (req.body || {}) as Record<string, unknown>;
+  const patch: Parameters<typeof db.updateUploadedGame>[1] = {};
+  if (typeof body.title === 'string') patch.title = body.title;
+  if (typeof body.emoji === 'string') patch.emoji = body.emoji;
+  if (typeof body.description === 'string') patch.description = body.description;
+  if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+  if (typeof body.premiumOnly === 'boolean') patch.premiumOnly = body.premiumOnly;
+  if (typeof body.url === 'string') {
+    const safeUrl = extractGameUrl(body.url.trim());
+    if (!safeUrl) {
+      res.status(400).json({ error: 'Enter a valid public https:// game URL or <iframe> embed code.' });
+      return;
+    }
+    patch.externalUrl = safeUrl;
+  }
+  const updated = db.updateUploadedGame(id, patch);
+  if (!updated) {
+    res.status(404).json({ error: 'Game not found.' });
+    return;
+  }
+  db.logAudit(req.admin!.username, 'game.updated', 'uploaded_game', id, Object.keys(patch).join(', '));
+  realtime.broadcastConfigAndNotices();
+  const { storedFilename: _s, ...pub } = updated;
+  res.json({ game: pub });
+});
+
+app.delete('/api/admin/games/:id', requireAdmin, (req: AdminAuthedRequest, res) => {
+  const id = String(req.params.id || '').trim();
+  const removed = db.deleteUploadedGame(id);
+  if (!removed) {
+    res.status(404).json({ error: 'Game not found.' });
+    return;
+  }
+  if (removed.storedFilename) {
+    const safePath = resolveSafeGamePath(removed.storedFilename);
+    if (safePath && fs.existsSync(safePath)) {
+      try {
+        fs.unlinkSync(safePath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+  db.logAudit(req.admin!.username, 'game.deleted', 'uploaded_game', id, removed.title);
+  realtime.broadcastConfigAndNotices();
+  res.json({ ok: true });
+});
+
 // ==========================================
 // VITE MIDDLEWARE (DEV) OR STATIC (PROD)
 // ==========================================
@@ -1702,7 +2496,9 @@ async function startServer() {
         req.path.startsWith('/node_modules/') ||
         req.path.startsWith('/assets/') ||
         path.extname(req.path) !== '' ||
-        !(req.headers.accept || '').includes('text/html')
+        (Boolean(req.headers.accept) &&
+          !req.headers.accept!.includes('text/html') &&
+          !req.headers.accept!.includes('*/*'))
       ) {
         return next();
       }

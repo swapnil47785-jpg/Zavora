@@ -20,6 +20,7 @@ import { AdminApp } from './components/AdminApp.js';
 import { loadCachedAiAvatar, saveCachedAiAvatar } from './components/HelpCenterAiChat.js';
 import { TopTickerBar } from './components/TopTickerBar.js';
 import { ShutdownOverlay } from './components/ShutdownOverlay.js';
+import { ShareModal } from './components/ShareModal.js';
 
 const PRIVATE_ADMIN_PATH = '/zavora-ops';
 
@@ -220,6 +221,8 @@ function PublicAppShell({
   setDismissedPopupIds,
 }: PublicAppShellProps) {
   const socket = useZavoraSocket(soundEnabled);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareReminderMode, setShareReminderMode] = useState(false);
   const fallbackConfig: PublicBootstrap['config'] = {
     siteEnabled: true,
     chatEnabled: true,
@@ -270,8 +273,47 @@ function PublicAppShell({
     tickerSpeed: 'normal',
     voiceWarningEnabled: true,
     adminAutoRecognize: true,
+    playableGamesEnabled: true,
+    playableGamesPremiumOnly: false,
+    shareEnabled: true,
+    shareLinkUrl: '',
+    sharePreviewTitle: '',
+    sharePreviewDescription: '',
+    sharePreviewImage: '',
+    shareVoiceText: '',
+    shareReminderEnabled: true,
+    shareReminderThreshold: 8,
   };
   const config = socket.bootstrap?.config || fallbackConfig;
+
+  const recordShareActivity = (weight = 1) => {
+    if (config.shareEnabled === false || config.shareReminderEnabled === false) return;
+    try {
+      const alreadyShared = localStorage.getItem('zavora_shared') === '1';
+      if (alreadyShared) return;
+      const prev = Number(localStorage.getItem('zavora_msgs_sent_total') || 0);
+      const next = prev + weight;
+      localStorage.setItem('zavora_msgs_sent_total', String(next));
+      const threshold = Math.max(2, Number(config.shareReminderThreshold || 8));
+      const rem1 = localStorage.getItem('zavora_share_rem1') === '1';
+      const rem2 = localStorage.getItem('zavora_share_rem2') === '1';
+      if (next >= threshold && !rem1) {
+        localStorage.setItem('zavora_share_rem1', '1');
+        window.setTimeout(() => {
+          setShareReminderMode(true);
+          setShareOpen(true);
+        }, 650);
+      } else if (next >= threshold + 12 && !rem2) {
+        localStorage.setItem('zavora_share_rem2', '1');
+        window.setTimeout(() => {
+          setShareReminderMode(true);
+          setShareOpen(true);
+        }, 650);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   useEffect(() => {
     if (!socket.bootstrap?.config) return;
@@ -418,11 +460,28 @@ function PublicAppShell({
           setPreferences={socket.setPreferences}
           onGoBeforeStart={() => navigate('/start')}
           onNavigate={navigate}
+          onOpenShare={
+            config.shareEnabled === false
+              ? undefined
+              : () => {
+                  setShareReminderMode(false);
+                  setShareOpen(true);
+                }
+          }
           theme={theme}
           onToggleTheme={toggleTheme}
           adminPath={PRIVATE_ADMIN_PATH}
           subscription={socket.subscription}
           onSubscribe={socket.submitSubscription}
+        />
+        <ShareModal
+          open={shareOpen}
+          reminderMode={shareReminderMode}
+          config={config}
+          onClose={() => {
+            setShareOpen(false);
+            setShareReminderMode(false);
+          }}
         />
         {popupNotice && (
           <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
@@ -507,13 +566,22 @@ function PublicAppShell({
         chatWarning={socket.chatWarning}
         onDismissWarning={socket.dismissWarning}
         activeGame={socket.activeGame}
+        activeUploadedGame={socket.activeUploadedGame}
         onSendIcebreaker={socket.sendIcebreaker}
-        onInviteGame={socket.inviteGame}
+        onInviteGame={(gameId) => {
+          socket.inviteGame(gameId);
+          recordShareActivity(Math.max(2, Math.ceil(Number(config.shareReminderThreshold || 8) / 2)));
+        }}
         onAcceptGame={socket.acceptGame}
         onDeclineGame={socket.declineGame}
         onCloseGame={socket.closeGame}
         onMoveGame={socket.moveGame}
         onRematchGame={socket.rematchGame}
+        onJoinUploadedGame={(uploadedGameId) => {
+          socket.joinUploadedGame(uploadedGameId);
+          recordShareActivity(Math.max(2, Math.ceil(Number(config.shareReminderThreshold || 8) / 2)));
+        }}
+        onLeaveUploadedGame={socket.leaveUploadedGame}
         ban={socket.ban}
         preferences={socket.preferences}
         notices={socket.notices}
@@ -525,18 +593,38 @@ function PublicAppShell({
         onCancelSearch={socket.cancelSearch}
         onNextStranger={socket.nextStranger}
         onEndChat={socket.endChat}
-        onSendMessage={socket.sendMessage}
+        onSendMessage={(body, replyTo) => {
+          socket.sendMessage(body, replyTo);
+          recordShareActivity(1);
+        }}
         onSendTyping={socket.sendTyping}
         onToggleReaction={socket.toggleReaction}
         onClearView={socket.clearConversationView}
         onBlockStranger={socket.blockStranger}
         onReportStranger={socket.reportStranger}
         onNavigate={navigate}
+        onOpenShare={
+          config.shareEnabled === false
+            ? undefined
+            : () => {
+                setShareReminderMode(false);
+                setShareOpen(true);
+              }
+        }
         subscription={socket.subscription}
         limitPromptTick={socket.limitPromptTick}
         onSubscribe={socket.submitSubscription}
           />
         </div>
+        <ShareModal
+          open={shareOpen}
+          reminderMode={shareReminderMode}
+          config={config}
+          onClose={() => {
+            setShareOpen(false);
+            setShareReminderMode(false);
+          }}
+        />
       </div>
     );
   }

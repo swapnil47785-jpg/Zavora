@@ -176,6 +176,35 @@ export function HelpCenterAiChat({ config }: HelpCenterAiChatProps) {
   const handleSend = async () => {
     const text = draft.trim();
     if (!text || sending) return;
+    const optimisticId = `tmp_${Date.now()}`;
+    const optimisticMsg = {
+      id: optimisticId,
+      chatId: session?.id || '',
+      role: 'user' as const,
+      body: text,
+      createdAt: new Date().toISOString(),
+    };
+    setSession((prev) =>
+      prev
+        ? { ...prev, messages: [...prev.messages, optimisticMsg] }
+        : {
+            id: '',
+            sessionId: getStoredSessionId(),
+            sessionShort: '',
+            deviceShort: '',
+            countryName: '',
+            status: 'active',
+            needsPermission: false,
+            permissionRequest: '',
+            adminDecision: null,
+            adminNote: '',
+            messageCount: 1,
+            lastMessage: text,
+            createdAt: optimisticMsg.createdAt,
+            updatedAt: optimisticMsg.createdAt,
+            messages: [optimisticMsg],
+          }
+    );
     setSending(true);
     setError('');
     setDraft('');

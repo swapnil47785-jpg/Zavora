@@ -44,6 +44,8 @@ import { AdminAiHelpTab } from './AdminAiHelpTab.js';
 import { AdminGamesTab } from './AdminGamesTab.js';
 import { AdminAiStudioTab } from './AdminAiStudioTab.js';
 import { AdminPrivateAiTab } from './AdminPrivateAiTab.js';
+import { AdminChatProfileCard } from './AdminChatProfileCard.js';
+import { AdminShareSettingsCard } from './AdminShareSettingsCard.js';
 import { apiUrl, parseJsonSafe, wsUrl } from '../lib/api.js';
 
 type AdminTab =
@@ -2248,6 +2250,19 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
 
           {/* WEBSITE CONTROL */}
           {tab === 'config' && config && (
+            <div className="space-y-6">
+              <AdminChatProfileCard
+                config={config}
+                authFetch={authFetch}
+                onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
+                showToast={showToast}
+              />
+              <AdminShareSettingsCard
+                config={config}
+                authFetch={authFetch}
+                onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
+                showToast={showToast}
+              />
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -2335,7 +2350,7 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                   <button
                     type="button"
                     onClick={() => {
-                      const nextCfg = { ...config, defaultTheme: 'light' as const, accentColor: '#0E6F78', accentColorDark: '#2FA8B2' };
+                      const nextCfg = { ...config, defaultTheme: 'light' as const, accentColor: '#00F0FF', accentColorDark: '#00E5F5' };
                       setConfig(nextCfg);
                       try {
                         localStorage.setItem('zavora_theme', 'light');
@@ -2343,8 +2358,8 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                       } catch {
                         // ignore
                       }
-                      onPaletteChange?.({ defaultTheme: 'light', accentColor: '#0E6F78', accentColorDark: '#2FA8B2' }, true);
-                      scheduleColorAutoSave({ defaultTheme: 'light', accentColor: '#0E6F78', accentColorDark: '#2FA8B2' });
+                      onPaletteChange?.({ defaultTheme: 'light', accentColor: '#00F0FF', accentColorDark: '#00E5F5' }, true);
+                      scheduleColorAutoSave({ defaultTheme: 'light', accentColor: '#00F0FF', accentColorDark: '#00E5F5' });
                     }}
                     className="w-full h-10 px-3 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] text-xs font-medium hover:bg-[#F7F8FA] dark:hover:bg-[#19222C]"
                   >
@@ -2356,7 +2371,7 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                   <div className="flex items-center gap-2">
                     <input
                       type="color"
-                      value={/^#[0-9a-fA-F]{6}$/.test(config.accentColor) ? config.accentColor : '#0E6F78'}
+                      value={/^#[0-9a-fA-F]{6}$/.test(config.accentColor) ? config.accentColor : '#00F0FF'}
                       onChange={(e) => {
                         const val = e.target.value.toUpperCase();
                         setConfig({ ...config, accentColor: val });
@@ -2376,7 +2391,7 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                           scheduleColorAutoSave({ defaultTheme: config.defaultTheme, accentColor: normalized, accentColorDark: config.accentColorDark });
                         }
                       }}
-                      placeholder="#0E6F78"
+                      placeholder="#00F0FF"
                       className="flex-1 h-10 px-3 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] bg-[#F7F8FA] dark:bg-[#0B0F14] font-mono-data text-xs"
                     />
                   </div>
@@ -2386,7 +2401,7 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                   <div className="flex items-center gap-2">
                     <input
                       type="color"
-                      value={/^#[0-9a-fA-F]{6}$/.test(config.accentColorDark) ? config.accentColorDark : '#2FA8B2'}
+                      value={/^#[0-9a-fA-F]{6}$/.test(config.accentColorDark) ? config.accentColorDark : '#00E5F5'}
                       onChange={(e) => {
                         const val = e.target.value.toUpperCase();
                         setConfig({ ...config, accentColorDark: val });
@@ -2406,7 +2421,7 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                           scheduleColorAutoSave({ defaultTheme: config.defaultTheme, accentColor: config.accentColor, accentColorDark: normalized });
                         }
                       }}
-                      placeholder="#2FA8B2"
+                      placeholder="#00E5F5"
                       className="flex-1 h-10 px-3 rounded-lg border border-[#E2E6EC] dark:border-[#232E3B] bg-[#F7F8FA] dark:bg-[#0B0F14] font-mono-data text-xs"
                     />
                   </div>
@@ -2527,6 +2542,7 @@ export function AdminApp({ theme, onToggleTheme, onBackToSite, onPaletteChange }
                 </div>
               </div>
             </form>
+            </div>
           )}
 
           {/* SECURITY & AUDIT */}

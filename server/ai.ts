@@ -11,13 +11,20 @@ export function isGeminiConfigured(): boolean {
   return Boolean((process.env.GEMINI_API_KEY || '').trim());
 }
 
+let cachedTextAi: GoogleGenAI | null = null;
+let cachedTextKey = '';
+
 function getClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  if (!cachedTextAi || cachedTextKey !== apiKey) {
+    cachedTextKey = apiKey;
+    cachedTextAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedTextAi;
 }
 
 let cachedAudioAi: GoogleGenAI | null = null;
@@ -161,7 +168,7 @@ export async function generateHelpAssistantReply(params: {
   }
 
   const { config, history, userMessage, isAdmin } = params;
-  const recent = history.slice(-14);
+  const recent = history.slice(-10);
   const callName = getAdminCallName(config);
 
   const systemInstruction = [
@@ -180,7 +187,7 @@ export async function generateHelpAssistantReply(params: {
     isAdmin && config.adminAutoRecognize
       ? ''
       : 'Permission & Admin Escalation Rule:\n- NEVER pretend to approve bans, unbans, refunds, bKash payments, subscriptions, or backend changes yourself.\n- Whenever the user asks for an admin action, reports a bug/problem, appeals a ban, asks about a payment/unlock, or requests something that needs admin permission, explain kindly that you have saved and forwarded the request to the admin for permission/review, and append this exact single tag at the very end of your message:\n  [ADMIN_PERMISSION: <short 1-sentence summary of what the user needs>]',
-    '- Respond concisely, warmly, and clearly in the SAME language the user writes in (Bengali, Banglish, or English).',
+    '- Respond super fast, warmly, and concisely (1–2 short sentences by default unless details are needed) in the SAME language the user writes in (Bengali, Banglish, or English).',
     config.aiAssistantInstructions ? `Admin custom instructions: ${config.aiAssistantInstructions}` : '',
   ]
     .filter(Boolean)
@@ -206,6 +213,7 @@ export async function generateHelpAssistantReply(params: {
     model: 'gemini-helium',
     system_instruction: systemInstruction,
     input,
+    generation_config: { thinking_level: 'minimal' },
     store: false,
   });
 
@@ -353,6 +361,7 @@ export async function generatePromoVideoScript(params: {
         required: ['title', 'totalDurationSec', 'voiceoverBn', 'ctaLabel', 'cinematicPrompt', 'scenes'],
       },
     },
+    generation_config: { thinking_level: 'low' },
     store: false,
   });
 
@@ -415,7 +424,7 @@ export async function runAdminAiAssistant(params: {
   }
 
   const { config, stats, history, message } = params;
-  const recent = history.slice(-10);
+  const recent = history.slice(-8);
 
   const callName = getAdminCallName(config);
   const systemInstruction = [
@@ -504,6 +513,7 @@ export async function runAdminAiAssistant(params: {
         required: ['reply'],
       },
     },
+    generation_config: { thinking_level: 'minimal' },
     store: false,
   });
 
@@ -661,6 +671,7 @@ export async function generateDailyWebsiteVoiceReport(params: {
         liveCounts,
         last24hAndTotals: snapshot,
       }),
+      generation_config: { thinking_level: 'minimal' },
       store: false,
     });
     const text = (interaction.output_text || '').trim();

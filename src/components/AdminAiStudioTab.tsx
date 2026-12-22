@@ -154,8 +154,8 @@ function drawSceneFrame(params: {
     mediaFilter = 'natural',
     showCardOverlay = true,
   } = params;
-  const accent = config.accentColor || '#0E6F78';
-  const accentDark = config.accentColorDark || '#2FA8B2';
+  const accent = config.accentColor || '#00F0FF';
+  const accentDark = config.accentColorDark || '#00E5F5';
   const siteName = config.siteName || 'ZAVORA';
   const isVertical = h > w;
   const hasRealMedia = Boolean(bgImage || (bgVideo && bgVideo.readyState >= 2));
@@ -495,7 +495,8 @@ export function AdminAiStudioTab({
         body: JSON.stringify({
           message: text,
           speak: voiceReplyOn,
-          history: nextHist.slice(-10).map((m) => ({ role: m.role, text: m.text })),
+          deferVoice: true,
+          history: nextHist.slice(-8).map((m) => ({ role: m.role, text: m.text })),
         }),
       });
       const data = await res.json();
@@ -513,8 +514,9 @@ export function AdminAiStudioTab({
         onConfigUpdated(data.config);
       }
       const replyText = String(data.reply || 'জি অ্যাডমিন, কাজটি হয়ে গেছে!');
+      const msgId = `a_${Date.now()}`;
       const assistantMsg: StudioMessage = {
-        id: `a_${Date.now()}`,
+        id: msgId,
         role: 'assistant',
         text: replyText,
         actions: Array.isArray(data.actionsApplied) ? data.actionsApplied : [],
@@ -522,7 +524,36 @@ export function AdminAiStudioTab({
         mimeType: data.mimeType || 'audio/wav',
       };
       setMessages((prev) => [...prev, assistantMsg]);
-      speakText(replyText, data.audioBase64, data.mimeType);
+
+      if (voiceReplyOn && replyText) {
+        if (data.audioBase64) {
+          speakText(replyText, data.audioBase64, data.mimeType);
+        } else {
+          const hasBn = /[\u0980-\u09FF]/.test(replyText);
+          void authFetch('/api/admin/ai/tts', {
+            method: 'POST',
+            body: JSON.stringify({
+              text: replyText.slice(0, 1200),
+              language: hasBn ? 'bn' : 'en',
+              tone: 'sweet',
+            }),
+          })
+            .then(async (ttsRes) => {
+              if (!ttsRes.ok) throw new Error('tts_failed');
+              const audio = (await ttsRes.json()) as { audioBase64?: string; mimeType?: string };
+              if (!audio.audioBase64) throw new Error('tts_empty');
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === msgId
+                    ? { ...m, audioBase64: audio.audioBase64, mimeType: audio.mimeType || 'audio/wav' }
+                    : m
+                )
+              );
+              speakText(replyText, audio.audioBase64, audio.mimeType || 'audio/wav');
+            })
+            .catch(() => speakText(replyText));
+        }
+      }
 
       if (data.promoVideoScript) {
         setScript(data.promoVideoScript);

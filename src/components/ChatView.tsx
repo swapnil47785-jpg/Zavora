@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -7,15 +7,21 @@ import {
   CheckCheck,
   Copy,
   Crown,
+  ExternalLink,
   Flag,
   Gamepad2,
+  Globe,
   HelpCircle,
   Loader2,
   LogOut,
+  Maximize2,
+  Minimize2,
   Moon,
   MoreVertical,
   Reply,
+  RotateCw,
   Send,
+  Share2,
   Smile,
   Sparkles,
   Volume2,
@@ -25,6 +31,7 @@ import {
 import type {
   ActiveBanInfo,
   ActiveGameState,
+  ActiveUploadedGameState,
   ChatMessage,
   ChatPhase,
   MatchPreferences,
@@ -32,11 +39,14 @@ import type {
   PartnerMeta,
   PublicBootstrap,
   PublicSubscriptionStatus,
+  UploadedGameItem,
 } from '../../shared/types.js';
 import { INTEREST_LABEL_MAP } from '../../shared/catalog.js';
+import { apiUrl, parseJsonSafe } from '../lib/api.js';
 import { BrandMark } from './BrandMark.js';
 import { SubscriptionModal } from './SubscriptionModal.js';
 import { ChatGameCard } from './ChatGameCard.js';
+import { VerifiedBadge } from './VerifiedBadge.js';
 
 interface ChatViewProps {
   config: PublicBootstrap['config'];
@@ -64,6 +74,7 @@ interface ChatViewProps {
   } | null;
   onDismissWarning?: () => void;
   activeGame?: ActiveGameState | null;
+  activeUploadedGame?: ActiveUploadedGameState | null;
   onSendIcebreaker?: () => void;
   onInviteGame?: (gameId: string) => void;
   onAcceptGame?: () => void;
@@ -71,6 +82,8 @@ interface ChatViewProps {
   onCloseGame?: () => void;
   onMoveGame?: (payload: { cell?: number; pick?: string | number }) => void;
   onRematchGame?: () => void;
+  onJoinUploadedGame?: (uploadedGameId: string) => void;
+  onLeaveUploadedGame?: () => void;
   ban: ActiveBanInfo | null;
   preferences: MatchPreferences;
   notices: NoticeItem[];
@@ -89,6 +102,7 @@ interface ChatViewProps {
   onBlockStranger: () => void;
   onReportStranger: (reason: string, details: string) => void;
   onNavigate: (route: string) => void;
+  onOpenShare?: () => void;
   subscription: PublicSubscriptionStatus | null;
   limitPromptTick: number;
   onSubscribe: (payload: {
@@ -132,6 +146,12 @@ function formatCountdown(targetIso: string | null | undefined, nowMs: number): s
   return `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function ChatView({
   config,
   wsConnected,
@@ -146,6 +166,7 @@ export function ChatView({
   chatWarning,
   onDismissWarning,
   activeGame,
+  activeUploadedGame,
   onSendIcebreaker,
   onInviteGame,
   onAcceptGame,
@@ -153,6 +174,8 @@ export function ChatView({
   onCloseGame,
   onMoveGame,
   onRematchGame,
+  onJoinUploadedGame,
+  onLeaveUploadedGame,
   ban,
   preferences,
   notices,
@@ -170,6 +193,7 @@ export function ChatView({
   onBlockStranger,
   onReportStranger,
   onNavigate,
+  onOpenShare,
   subscription,
   limitPromptTick,
   onSubscribe,
@@ -189,6 +213,9 @@ export function ChatView({
   const [activeReactMsgId, setActiveReactMsgId] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   const [viewportBox, setViewportBox] = useState<{ height: number; offsetTop: number } | null>(null);
+  const [uploadedGames, setUploadedGames] = useState<UploadedGameItem[]>([]);
+  const [uploadedGameExpanded, setUploadedGameExpanded] = useState(false);
+  const [iframeReloadKey, setIframeReloadKey] = useState(0);
 
   const endRef = useRef<HTMLDivElement | null>(null);
   const typingTimerRef = useRef<number | null>(null);
@@ -238,6 +265,45 @@ export function ChatView({
       setShowSubModal(true);
     }
   }, [config.subscriptionEnabled, limitPromptTick]);
+
+  const fetchUploadedGames = useCallback(async () => {
+    if (config.playableGamesEnabled === false) {
+      setUploadedGames([]);
+      return;
+    }
+    try {
+      const res = await fetch(apiUrl('/api/public/games'), {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const { data } = await parseJsonSafe<{ enabled?: boolean; games?: UploadedGameItem[] }>(res);
+      if (data && data.enabled !== false && Array.isArray(data.games)) {
+        setUploadedGames(data.games);
+      } else {
+        setUploadedGames([]);
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, [config.playableGamesEnabled]);
+
+  useEffect(() => {
+    if (phase === 'connected') {
+      fetchUploadedGames();
+    }
+  }, [phase, fetchUploadedGames, config.playableGamesPremiumOnly, subscription?.active]);
+
+  useEffect(() => {
+    if (showFunMenu) {
+      fetchUploadedGames();
+    }
+  }, [showFunMenu, fetchUploadedGames]);
+
+  useEffect(() => {
+    if (!activeUploadedGame) {
+      setUploadedGameExpanded(false);
+    }
+  }, [activeUploadedGame]);
 
   const handleInputChange = (val: string) => {
     if (config.maxMessageLength > 0 && val.length > config.maxMessageLength) return;
@@ -349,9 +415,15 @@ export function ChatView({
     );
   }
 
+  const partnerDisplayName =
+    phase === 'connected' && partner?.displayName ? partner.displayName.trim() : '';
+  const partnerAvatarUrl =
+    phase === 'connected' && partner?.avatarUrl ? partner.avatarUrl.trim() : '';
+  const partnerIsVerified = Boolean(phase === 'connected' && partner?.isVerified);
+
   const headerTitle =
     phase === 'connected'
-      ? 'Chatting with a stranger'
+      ? partnerDisplayName || 'Chatting with a stranger'
       : phase === 'searching'
       ? 'Finding a stranger'
       : phase === 'partner_left'
@@ -384,10 +456,21 @@ export function ChatView({
       <div className="shrink-0 px-3 pt-3 pb-1 max-w-3xl w-full mx-auto">
         <header className="relative bg-white dark:bg-[#121A21] border border-[#DEE5E7] dark:border-[#22303B] rounded-2xl px-3.5 py-2.5 shadow-[0_6px_24px_rgba(13,27,33,0.06)] flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <BrandMark preset={config.logoPreset} logoUrl={config.logoUrl} size={32} />
+            {partnerAvatarUrl ? (
+              <img
+                src={partnerAvatarUrl}
+                alt={partnerDisplayName || 'Chat profile'}
+                className="w-9 h-9 rounded-full object-cover border border-[#DEE5E7] dark:border-[#22303B] shrink-0 shadow-2xs"
+              />
+            ) : (
+              <BrandMark preset={config.logoPreset} logoUrl={config.logoUrl} size={32} />
+            )}
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-[15px] font-display font-semibold text-[#0D1B21] dark:text-[#EDF3F5] truncate">
                 <span className="truncate">{headerTitle}</span>
+                {partnerIsVerified && (
+                  <VerifiedBadge size={16} title={partnerDisplayName ? `Verified ${partnerDisplayName}` : 'Verified Admin'} />
+                )}
                 {phase === 'connected' && partner?.showCountry && partner.countryName && (
                   <span className="text-xs font-normal text-[#53646B] dark:text-[#8B9FA9] shrink-0">
                     · {partner.countryName}
@@ -458,6 +541,19 @@ export function ChatView({
                   <HelpCircle className="w-4 h-4 text-[var(--zavora-accent)]" />
                   Help Center
                 </button>
+                {onOpenShare && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMenu(false);
+                      onOpenShare();
+                    }}
+                    className="w-full px-4 py-2.5 text-left text-sm text-[#0D1B21] dark:text-[#EDF3F5] hover:bg-[#F3F6F6] dark:hover:bg-[#18222B] flex items-center gap-3"
+                  >
+                    <Share2 className="w-4 h-4 text-[var(--zavora-accent)]" />
+                    Share website
+                  </button>
+                )}
 
                 {phase === 'connected' || phase === 'partner_left' || phase === 'ended' ? (
                   <>
@@ -681,11 +777,26 @@ export function ChatView({
                     key={msg.id}
                     className={`group flex flex-col animate-zavora-pop ${isSelf ? 'items-end' : 'items-start'}`}
                   >
+                    {!isSelf && (partnerDisplayName || partnerIsVerified) && (
+                      <div className={`flex items-center gap-1 mb-1 text-[11px] font-semibold text-[#0D1B21] dark:text-[#EDF3F5] ${partnerAvatarUrl ? 'pl-8' : 'pl-1'}`}>
+                        <span>{partnerDisplayName || 'Stranger'}</span>
+                        {partnerIsVerified && (
+                          <VerifiedBadge size={13} title={partnerDisplayName ? `Verified ${partnerDisplayName}` : 'Verified Admin'} />
+                        )}
+                      </div>
+                    )}
                     <div
                       className={`flex items-end gap-1.5 max-w-[85%] sm:max-w-[72%] ${
                         isSelf ? 'flex-row-reverse' : 'flex-row'
                       }`}
                     >
+                      {!isSelf && partnerAvatarUrl && (
+                        <img
+                          src={partnerAvatarUrl}
+                          alt={partnerDisplayName || 'Admin'}
+                          className="w-6 h-6 rounded-full object-cover border border-[#DEE5E7] dark:border-[#22303B] shrink-0 mb-0.5"
+                        />
+                      )}
                       <div
                         className={`rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed break-words whitespace-pre-wrap shadow-[0_2px_8px_rgba(13,27,33,0.04)] ${
                           isSelf
@@ -704,7 +815,7 @@ export function ChatView({
                             }`}
                           >
                             <span className="font-medium mr-1">
-                              {msg.replyTo.sender === 'self' ? 'You:' : 'Stranger:'}
+                              {msg.replyTo.sender === 'self' ? 'You:' : `${partnerDisplayName || 'Stranger'}:`}
                             </span>
                             {msg.replyTo.snippet}
                           </div>
@@ -854,10 +965,165 @@ export function ChatView({
           if (g.type === 'would_you_rather') return Boolean(config.pollsEnabled || config.gamesEnabled);
           return Boolean(config.gamesEnabled);
         });
+        const visibleUploadedGames =
+          config.playableGamesEnabled === false ? [] : uploadedGames;
         const hasFunMenu =
-          phase === 'connected' && (Boolean(config.icebreakersEnabled) || enabledGames.length > 0);
+          phase === 'connected' &&
+          (Boolean(config.icebreakersEnabled) ||
+            enabledGames.length > 0 ||
+            visibleUploadedGames.length > 0);
         return (
         <div className="shrink-0 px-3 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] max-w-3xl w-full mx-auto">
+          {activeUploadedGame && phase === 'connected' && (
+            <div className="mb-2 bg-white dark:bg-[#121A21] border border-[var(--zavora-accent)]/45 rounded-2xl overflow-hidden shadow-[0_10px_28px_rgba(13,27,33,0.12)] animate-zavora-pop">
+              <div className="px-3.5 py-2.5 border-b border-[#EDF1F2] dark:border-[#1C2730] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-lg leading-none shrink-0">{activeUploadedGame.emoji}</span>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-sm font-semibold text-[#0D1B21] dark:text-[#EDF3F5] truncate">
+                      {activeUploadedGame.title}
+                    </h3>
+                    <p className="text-[10px] text-[var(--zavora-accent)] font-medium truncate">
+                      Playing together · Exit closes for both
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {!activeUploadedGame.locked && activeUploadedGame.kind !== 'apk' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setIframeReloadKey((k) => k + 1)}
+                        aria-label="Reload game"
+                        title="Reload game"
+                        className="w-7 h-7 rounded-full hover:bg-[#EDF1F2] dark:hover:bg-[#18222B] text-[#53646B] dark:text-[#8B9FA9] inline-flex items-center justify-center"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                      {activeUploadedGame.kind === 'url' && activeUploadedGame.fileUrl && (
+                        <a
+                          href={activeUploadedGame.fileUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label="Open game in new tab"
+                          title="Open in new tab"
+                          className="w-7 h-7 rounded-full hover:bg-[#EDF1F2] dark:hover:bg-[#18222B] text-[#53646B] dark:text-[#8B9FA9] inline-flex items-center justify-center"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setUploadedGameExpanded((v) => !v)}
+                        aria-label={uploadedGameExpanded ? 'Shrink game view' : 'Expand game view'}
+                        title={uploadedGameExpanded ? 'Shrink' : 'Expand'}
+                        className="w-7 h-7 rounded-full hover:bg-[#EDF1F2] dark:hover:bg-[#18222B] text-[#53646B] dark:text-[#8B9FA9] inline-flex items-center justify-center"
+                      >
+                        {uploadedGameExpanded ? (
+                          <Minimize2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Maximize2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onLeaveUploadedGame?.()}
+                    aria-label="Exit game for both users"
+                    title="Exit game"
+                    className="h-7 px-2.5 rounded-full bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-[11px] font-semibold inline-flex items-center gap-1"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Exit
+                  </button>
+                </div>
+              </div>
+
+              {activeUploadedGame.locked ? (
+                <div className="p-4 text-center space-y-2.5">
+                  <div className="w-10 h-10 mx-auto rounded-2xl bg-[#FEF3C7] text-[#B45309] inline-flex items-center justify-center">
+                    <Crown className="w-5 h-5" />
+                  </div>
+                  <p className="text-xs text-[#53646B] dark:text-[#8B9FA9]">
+                    Stranger started <strong className="text-[#0D1B21] dark:text-[#EDF3F5]">{activeUploadedGame.title}</strong>. Active subscription is required to join.
+                  </p>
+                  {config.subscriptionEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSubModal(true)}
+                      className="h-9 px-5 rounded-full bg-[var(--zavora-accent)] hover:bg-[var(--zavora-accent-hover)] text-white text-xs font-semibold"
+                    >
+                      Upgrade to unlock
+                    </button>
+                  )}
+                </div>
+              ) : activeUploadedGame.kind === 'apk' ? (
+                <div className="p-4 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-1.5 py-0.5 rounded bg-[var(--zavora-accent-soft)] text-[var(--zavora-accent)] text-[10px] font-bold">
+                      APK
+                    </span>
+                    {activeUploadedGame.fileSizeBytes > 0 && (
+                      <span className="text-[11px] text-[#53646B] dark:text-[#8B9FA9]">
+                        {formatBytes(activeUploadedGame.fileSizeBytes)}
+                      </span>
+                    )}
+                    <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                      Download disabled
+                    </span>
+                  </div>
+                  <p className="text-xs leading-relaxed text-[#53646B] dark:text-[#8B9FA9]">
+                    Android <span className="font-semibold text-[#0D1B21] dark:text-[#EDF3F5]">.apk</span> ফাইল সরাসরি ওয়েব ব্রাউজারে চালানো যায় না এবং ডাউনলোড বন্ধ রাখা হয়েছে। চ্যাটে সরাসরি একসাথে খেলার জন্য অ্যাডমিন প্যানেল থেকে <span className="font-semibold text-[#0D1B21] dark:text-[#EDF3F5]">HTML5 (.html)</span> গেম অথবা ওয়েব গেমের লিংক আপলোড করুন।
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  <div
+                    className={`w-full bg-black transition-[height] duration-200 ${
+                      uploadedGameExpanded ? 'h-[60dvh]' : 'h-[300px] sm:h-[360px]'
+                    }`}
+                  >
+                    <iframe
+                      key={`${activeUploadedGame.id}_${iframeReloadKey}`}
+                      src={
+                        activeUploadedGame.kind === 'url'
+                          ? activeUploadedGame.fileUrl
+                          : apiUrl(activeUploadedGame.fileUrl)
+                      }
+                      title={activeUploadedGame.title}
+                      sandbox={
+                        activeUploadedGame.kind === 'url'
+                          ? 'allow-scripts allow-same-origin allow-pointer-lock allow-popups allow-forms allow-orientation-lock'
+                          : 'allow-scripts allow-pointer-lock allow-popups allow-forms'
+                      }
+                      allow="fullscreen; autoplay; gamepad; clipboard-read; clipboard-write; accelerometer; gyroscope"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full border-0"
+                      allowFullScreen
+                    />
+                  </div>
+                  {activeUploadedGame.kind === 'url' && activeUploadedGame.fileUrl && (
+                    <div className="px-3 py-1.5 bg-[#F8FAFA] dark:bg-[#0D1419] border-t border-[#EDF1F2] dark:border-[#1C2730] flex items-center justify-between gap-2 text-[10px] text-[#53646B] dark:text-[#8B9FA9]">
+                      <span className="truncate">
+                        If the site blocks embedding, open it directly in a new tab.
+                      </span>
+                      <a
+                        href={activeUploadedGame.fileUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-[var(--zavora-accent)] hover:underline inline-flex items-center gap-0.5 shrink-0"
+                      >
+                        Open
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {activeGame && phase === 'connected' && (
             <ChatGameCard
               game={activeGame}
@@ -947,6 +1213,70 @@ export function ChatView({
                       </button>
                     );
                   })}
+                </div>
+              )}
+
+              {visibleUploadedGames.length > 0 && (
+                <div className="pt-2 border-t border-[#EDF1F2] dark:border-[#1C2730] space-y-1.5">
+                  <div className="flex items-center justify-between px-0.5">
+                    <span className="text-[11px] font-semibold text-[#53646B] dark:text-[#8B9FA9]">
+                      Games &amp; APKs (Play together)
+                    </span>
+                    <span className="text-[10px] text-[var(--zavora-accent)] font-medium">
+                      Auto-join
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[180px] overflow-y-auto">
+                    {visibleUploadedGames.map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => {
+                          setShowFunMenu(false);
+                          if (g.locked) {
+                            setShowSubModal(true);
+                            return;
+                          }
+                          onJoinUploadedGame?.(g.id);
+                        }}
+                        className="p-2.5 rounded-xl bg-[#F3F6F6] dark:bg-[#0A0F13] border border-[#DEE5E7] dark:border-[#22303B] hover:border-[var(--zavora-accent)] text-left flex items-center gap-2.5 transition-colors"
+                      >
+                        <span className="text-lg leading-none shrink-0">{g.emoji}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1">
+                            <span className="text-xs font-semibold text-[#0D1B21] dark:text-[#EDF3F5] truncate">
+                              {g.title}
+                            </span>
+                            {g.kind === 'apk' ? (
+                              <span className="px-1 py-0.5 rounded bg-[var(--zavora-accent-soft)] text-[var(--zavora-accent)] text-[9px] font-bold shrink-0">
+                                APK
+                              </span>
+                            ) : g.kind === 'url' ? (
+                              <span className="px-1 py-0.5 rounded bg-sky-500/10 text-sky-600 dark:text-sky-400 text-[9px] font-bold inline-flex items-center gap-0.5 shrink-0">
+                                <Globe className="w-2.5 h-2.5" />
+                                WEB
+                              </span>
+                            ) : (
+                              <span className="px-1 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[9px] font-bold shrink-0">
+                                HTML5
+                              </span>
+                            )}
+                            {(g.premiumOnly || g.locked) && (
+                              <span className="px-1 py-0.5 rounded-full bg-[#FEF3C7] text-[#B45309] text-[9px] font-semibold inline-flex items-center gap-0.5 shrink-0">
+                                <Crown className="w-2.5 h-2.5" />
+                                PRO
+                              </span>
+                            )}
+                          </div>
+                          {g.description && (
+                            <p className="text-[10px] text-[#53646B] dark:text-[#8B9FA9] truncate">
+                              {g.description}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

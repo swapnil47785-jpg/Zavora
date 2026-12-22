@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ActiveBanInfo,
   ActiveGameState,
+  ActiveUploadedGameState,
   ChatMessage,
   ChatPhase,
   MatchPreferences,
@@ -66,6 +67,9 @@ export function useZavoraSocket(soundEnabled: boolean) {
   const [strangersOnlineCount, setStrangersOnlineCount] = useState(0);
   const [activeConversations, setActiveConversations] = useState(0);
   const [waitingCount, setWaitingCount] = useState(0);
+  const [totalVisitors, setTotalVisitors] = useState(0);
+  const [totalChats, setTotalChats] = useState(0);
+  const [totalMessages, setTotalMessages] = useState(0);
   const [notices, setNotices] = useState<NoticeItem[]>([]);
   const [ban, setBan] = useState<ActiveBanInfo | null>(null);
   const [subscription, setSubscription] = useState<PublicSubscriptionStatus | null>(null);
@@ -92,6 +96,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
     speaking?: boolean;
   } | null>(null);
   const [activeGame, setActiveGame] = useState<ActiveGameState | null>(null);
+  const [activeUploadedGame, setActiveUploadedGame] = useState<ActiveUploadedGameState | null>(null);
 
   const [preferences, setPreferences] = useState<MatchPreferences>(() => {
     try {
@@ -283,6 +288,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
           setStatusNotice('');
           setChatWarning(null);
           setActiveGame(null);
+          setActiveUploadedGame(null);
           setMessages([
             {
               id: `sys_match_${Date.now()}`,
@@ -322,6 +328,11 @@ export function useZavoraSocket(soundEnabled: boolean) {
 
         case 'partner:reconnected': {
           setPartnerReconnecting(false);
+          break;
+        }
+
+        case 'partner:update': {
+          setPartner((data.partner as PartnerMeta) || null);
           break;
         }
 
@@ -509,6 +520,24 @@ export function useZavoraSocket(soundEnabled: boolean) {
           break;
         }
 
+        case 'uploaded_game:state': {
+          const uploadedGame = data.uploadedGame as ActiveUploadedGameState | undefined;
+          if (uploadedGame) {
+            setActiveUploadedGame(uploadedGame);
+            if (!uploadedGame.startedByMe && soundRef.current) {
+              playSoftTone('message');
+            }
+          }
+          break;
+        }
+
+        case 'uploaded_game:closed': {
+          setActiveUploadedGame(null);
+          const reason = String(data.reason || '');
+          if (reason) appendSystemMessage(reason);
+          break;
+        }
+
         case 'chat:partner_left': {
           pendingMessagesRef.current = [];
           setPhase('partner_left');
@@ -517,6 +546,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
           setPartnerReconnecting(false);
           setChatWarning(null);
           setActiveGame(null);
+          setActiveUploadedGame(null);
           const leaveReason = String(
             data.reason || 'Stranger left. Previous chat was automatically deleted.'
           );
@@ -561,6 +591,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
           const nextBan = (data.ban as ActiveBanInfo) || null;
           const delayMs = Number(data.delayScreenMs || 0);
           setActiveGame(null);
+          setActiveUploadedGame(null);
           setMessages([]);
           setPartner(null);
           if (banDelayTimerRef.current) {
@@ -652,6 +683,9 @@ export function useZavoraSocket(soundEnabled: boolean) {
         setStrangersOnlineCount(Number(data.strangersOnlineCount ?? 0));
         setActiveConversations(Number(data.activeConversations || 0));
         setWaitingCount(Number(data.waitingCount || 0));
+        setTotalVisitors(Number(data.totalVisitors || 0));
+        setTotalChats(Number(data.totalChats || 0));
+        setTotalMessages(Number(data.totalMessages || 0));
         setNotices(Array.isArray(data.notices) ? data.notices : []);
         if (data.subscription) {
           setSubscription(data.subscription as PublicSubscriptionStatus);
@@ -710,6 +744,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
     setStatusNotice('');
     setChatWarning(null);
     setActiveGame(null);
+    setActiveUploadedGame(null);
     setPhase('searching');
     const ok = sendRaw({ type: 'chat:next', preferences });
     if (ok) {
@@ -732,6 +767,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
     setPartnerReconnecting(false);
     setChatWarning(null);
     setActiveGame(null);
+    setActiveUploadedGame(null);
     setStatusNotice('Chat ended and automatically deleted.');
   }, [sendRaw]);
 
@@ -771,6 +807,17 @@ export function useZavoraSocket(soundEnabled: boolean) {
 
   const rematchGame = useCallback(() => {
     sendRaw({ type: 'game:rematch' });
+  }, [sendRaw]);
+
+  const joinUploadedGame = useCallback(
+    (uploadedGameId: string) => {
+      sendRaw({ type: 'uploaded_game:join', uploadedGameId });
+    },
+    [sendRaw]
+  );
+
+  const leaveUploadedGame = useCallback(() => {
+    sendRaw({ type: 'uploaded_game:leave' });
   }, [sendRaw]);
 
   const sendMessage = useCallback(
@@ -890,6 +937,9 @@ export function useZavoraSocket(soundEnabled: boolean) {
     strangersOnlineCount,
     activeConversations,
     waitingCount,
+    totalVisitors,
+    totalChats,
+    totalMessages,
     notices,
     ban,
     subscription,
@@ -907,6 +957,7 @@ export function useZavoraSocket(soundEnabled: boolean) {
     chatWarning,
     dismissWarning,
     activeGame,
+    activeUploadedGame,
     sendIcebreaker,
     inviteGame,
     acceptGame,
@@ -914,6 +965,8 @@ export function useZavoraSocket(soundEnabled: boolean) {
     closeGame,
     moveGame,
     rematchGame,
+    joinUploadedGame,
+    leaveUploadedGame,
     preferences,
     setPreferences,
     startMatching,

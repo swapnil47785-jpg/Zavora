@@ -194,6 +194,41 @@ export function AdminPrivateAiTab({
     [voiceReplyOn]
   );
 
+  const fetchAndSpeakAsync = useCallback(
+    (msgId: string, text: string, languageHint?: 'bn' | 'en') => {
+      const clean = text.trim();
+      if (!clean) return;
+      setCallStatus('speaking');
+      const hasBn = /[\u0980-\u09FF]/.test(clean);
+      const lang: 'bn' | 'en' = languageHint || (hasBn ? 'bn' : 'en');
+      void authFetch('/api/admin/ai/tts', {
+        method: 'POST',
+        body: JSON.stringify({ text: clean.slice(0, 1200), language: lang, tone: 'sweet' }),
+      })
+        .then(async (ttsRes) => {
+          if (!ttsRes.ok) throw new Error('tts_failed');
+          const audio = (await ttsRes.json()) as { audioBase64?: string; mimeType?: string };
+          if (!audio.audioBase64) throw new Error('tts_empty');
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === msgId
+                ? { ...m, audioBase64: audio.audioBase64, mimeType: audio.mimeType || 'audio/wav' }
+                : m
+            )
+          );
+          if (voiceReplyOn || callActiveRef.current) {
+            speakAndResumeCall(clean, audio.audioBase64, audio.mimeType || 'audio/wav');
+          }
+        })
+        .catch(() => {
+          if (voiceReplyOn || callActiveRef.current) {
+            speakAndResumeCall(clean);
+          }
+        });
+    },
+    [authFetch, speakAndResumeCall, voiceReplyOn]
+  );
+
   const sendMessage = useCallback(
     async (rawText: string, fromCall = false) => {
       const text = rawText.trim();
@@ -210,6 +245,7 @@ export function AdminPrivateAiTab({
           body: JSON.stringify({
             message: text,
             speak: voiceReplyOn || fromCall,
+            deferVoice: true,
           }),
         });
         const data = await res.json();
@@ -243,8 +279,13 @@ export function AdminPrivateAiTab({
         setMessages((prev) => [...prev, ...nextItems]);
 
         const replyText = String(data.assistantMessage?.body || '');
+        const replyId = String(data.assistantMessage?.id || '');
         if (replyText && (voiceReplyOn || fromCall)) {
-          speakAndResumeCall(replyText, data.audioBase64, data.mimeType);
+          if (data.audioBase64) {
+            speakAndResumeCall(replyText, data.audioBase64, data.mimeType);
+          } else {
+            fetchAndSpeakAsync(replyId, replyText);
+          }
         } else if (callActiveRef.current && !callMutedRef.current) {
           setCallStatus('listening');
           restartTimerRef.current = window.setTimeout(() => startListeningTurnRef.current(), 500);
@@ -259,7 +300,7 @@ export function AdminPrivateAiTab({
         busyRef.current = false;
       }
     },
-    [authFetch, onConfigUpdated, showToast, speakAndResumeCall, stopListening, voiceReplyOn]
+    [authFetch, fetchAndSpeakAsync, onConfigUpdated, showToast, speakAndResumeCall, stopListening, voiceReplyOn]
   );
 
   startListeningTurnRef.current = () => {
@@ -341,7 +382,7 @@ export function AdminPrivateAiTab({
     try {
       const res = await authFetch('/api/admin/private-ai/daily-report', {
         method: 'POST',
-        body: JSON.stringify({ speak: true }),
+        body: JSON.stringify({ speak: true, deferVoice: true }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -358,7 +399,11 @@ export function AdminPrivateAiTab({
           mimeType: data.mimeType || 'audio/wav',
         };
         setMessages((prev) => [...prev, msg]);
-        speakAndResumeCall(msg.body, msg.audioBase64, msg.mimeType);
+        if (msg.audioBase64) {
+          speakAndResumeCall(msg.body, msg.audioBase64, msg.mimeType);
+        } else {
+          fetchAndSpeakAsync(msg.id, msg.body, 'bn');
+        }
       }
       showToast('ok', 'Daily voice report delivered.');
     } catch {

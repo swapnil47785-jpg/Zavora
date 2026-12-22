@@ -20,6 +20,8 @@ import type {
   PublicSubscriptionStatus,
   SiteConfig,
   SubscriptionPlan,
+  UploadedGameItem,
+  UploadedGameKind,
 } from '../shared/types.js';
 import { shortSessionLabel } from './security.js';
 
@@ -34,8 +36,8 @@ const DEFAULT_CONFIG: SiteConfig = {
   logoPreset: 'aperture',
   logoUrl: '',
   defaultTheme: 'light',
-  accentColor: '#0E6F78',
-  accentColorDark: '#2FA8B2',
+  accentColor: '#00F0FF',
+  accentColorDark: '#00E5F5',
   heroHeadline: 'Calm, anonymous conversations without an account.',
   heroSubheadline:
     'Meet one real stranger at a time in a strictly text-only space. No profiles, no phone numbers, and no permanent chat history.',
@@ -174,6 +176,21 @@ const DEFAULT_CONFIG: SiteConfig = {
   adminAiTone: 'best_friend',
   adminAiLanguage: 'auto',
   adminProfileNotes: '',
+  playableGamesEnabled: true,
+  playableGamesPremiumOnly: false,
+  shareEnabled: true,
+  shareLinkUrl: '',
+  sharePreviewTitle: '',
+  sharePreviewDescription: '',
+  sharePreviewImage: '',
+  shareVoiceText: '',
+  shareReminderEnabled: true,
+  shareReminderThreshold: 8,
+  adminChatName: 'Admin',
+  adminChatAvatar: '',
+  adminChatShowName: true,
+  adminChatShowVerified: true,
+  adminChatShowAvatar: true,
 };
 
 export interface DbAdminUser {
@@ -657,6 +674,105 @@ class ZavoraDatabase {
         .run(new Date().toISOString());
     }
 
+    const migrationV11 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 11')
+      .get();
+    if (!migrationV11) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS uploaded_games (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          emoji TEXT NOT NULL DEFAULT '🎮',
+          description TEXT NOT NULL DEFAULT '',
+          kind TEXT NOT NULL DEFAULT 'apk',
+          stored_filename TEXT NOT NULL DEFAULT '',
+          external_url TEXT NOT NULL DEFAULT '',
+          file_size_bytes INTEGER NOT NULL DEFAULT 0,
+          download_count INTEGER NOT NULL DEFAULT 0,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          premium_only INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_uploaded_games_enabled ON uploaded_games(enabled, created_at);
+      `);
+      const cfgRow = this.db.prepare('SELECT config_json FROM site_config WHERE id = 1').get();
+      if (cfgRow && typeof cfgRow.config_json === 'string') {
+        try {
+          const parsed = JSON.parse(cfgRow.config_json) as Record<string, unknown>;
+          // Lock the vivid electric aqua/cyan theme from the user's reference screenshot
+          parsed.defaultTheme = 'light';
+          parsed.accentColor = '#00F0FF';
+          parsed.accentColorDark = '#00E5F5';
+          if (typeof parsed.playableGamesEnabled !== 'boolean') parsed.playableGamesEnabled = true;
+          if (typeof parsed.playableGamesPremiumOnly !== 'boolean') parsed.playableGamesPremiumOnly = false;
+          if (typeof parsed.shareReminderEnabled !== 'boolean') parsed.shareReminderEnabled = true;
+          if (typeof parsed.shareReminderThreshold !== 'number' || parsed.shareReminderThreshold < 2) {
+            parsed.shareReminderThreshold = 8;
+          }
+          this.db
+            .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
+            .run(JSON.stringify(parsed), new Date().toISOString());
+        } catch {
+          // ignore malformed config
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (11, ?)')
+        .run(new Date().toISOString());
+    }
+
+    const migrationV12 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 12')
+      .get();
+    if (!migrationV12) {
+      const cfgRow = this.db.prepare('SELECT config_json FROM site_config WHERE id = 1').get();
+      if (cfgRow && typeof cfgRow.config_json === 'string') {
+        try {
+          const parsed = JSON.parse(cfgRow.config_json) as Record<string, unknown>;
+          if (typeof parsed.adminChatName !== 'string') parsed.adminChatName = 'Admin';
+          if (typeof parsed.adminChatAvatar !== 'string') parsed.adminChatAvatar = '';
+          if (typeof parsed.adminChatShowName !== 'boolean') parsed.adminChatShowName = true;
+          if (typeof parsed.adminChatShowVerified !== 'boolean') parsed.adminChatShowVerified = true;
+          if (typeof parsed.adminChatShowAvatar !== 'boolean') parsed.adminChatShowAvatar = true;
+          this.db
+            .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
+            .run(JSON.stringify(parsed), new Date().toISOString());
+        } catch {
+          // ignore malformed config
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (12, ?)')
+        .run(new Date().toISOString());
+    }
+
+    const migrationV13 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 13')
+      .get();
+    if (!migrationV13) {
+      const cfgRow = this.db.prepare('SELECT config_json FROM site_config WHERE id = 1').get();
+      if (cfgRow && typeof cfgRow.config_json === 'string') {
+        try {
+          const parsed = JSON.parse(cfgRow.config_json) as Record<string, unknown>;
+          if (typeof parsed.shareEnabled !== 'boolean') parsed.shareEnabled = true;
+          if (typeof parsed.shareLinkUrl !== 'string') parsed.shareLinkUrl = '';
+          if (typeof parsed.sharePreviewTitle !== 'string') parsed.sharePreviewTitle = '';
+          if (typeof parsed.sharePreviewDescription !== 'string') parsed.sharePreviewDescription = '';
+          if (typeof parsed.sharePreviewImage !== 'string') parsed.sharePreviewImage = '';
+          if (typeof parsed.shareVoiceText !== 'string') parsed.shareVoiceText = '';
+          this.db
+            .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
+            .run(JSON.stringify(parsed), new Date().toISOString());
+        } catch {
+          // ignore malformed config
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (13, ?)')
+        .run(new Date().toISOString());
+    }
+
     // Reset stale online flags on server boot and run retention cleanup
     this.db.prepare('UPDATE visitor_sessions SET is_online = 0').run();
     this.runRetentionCleanup();
@@ -798,6 +914,59 @@ class ZavoraDatabase {
       adminProfileNotes: String(patch.adminProfileNotes ?? current.adminProfileNotes ?? '')
         .trim()
         .slice(0, 1200),
+      playableGamesEnabled:
+        typeof patch.playableGamesEnabled === 'boolean'
+          ? patch.playableGamesEnabled
+          : current.playableGamesEnabled !== false,
+      playableGamesPremiumOnly:
+        typeof patch.playableGamesPremiumOnly === 'boolean'
+          ? patch.playableGamesPremiumOnly
+          : Boolean(current.playableGamesPremiumOnly),
+      shareEnabled:
+        typeof patch.shareEnabled === 'boolean'
+          ? patch.shareEnabled
+          : current.shareEnabled !== false,
+      shareLinkUrl: String(patch.shareLinkUrl ?? current.shareLinkUrl ?? '')
+        .trim()
+        .slice(0, 400),
+      sharePreviewTitle: String(patch.sharePreviewTitle ?? current.sharePreviewTitle ?? '')
+        .trim()
+        .slice(0, 90),
+      sharePreviewDescription: String(
+        patch.sharePreviewDescription ?? current.sharePreviewDescription ?? ''
+      )
+        .trim()
+        .slice(0, 220),
+      sharePreviewImage: String(patch.sharePreviewImage ?? current.sharePreviewImage ?? '')
+        .trim()
+        .slice(0, 400),
+      shareVoiceText: String(patch.shareVoiceText ?? current.shareVoiceText ?? '')
+        .trim()
+        .slice(0, 400),
+      shareReminderEnabled:
+        typeof patch.shareReminderEnabled === 'boolean'
+          ? patch.shareReminderEnabled
+          : current.shareReminderEnabled !== false,
+      shareReminderThreshold: Math.min(
+        100,
+        Math.max(2, Math.floor(Number(patch.shareReminderThreshold ?? current.shareReminderThreshold ?? 8) || 8))
+      ),
+      adminChatName: String(patch.adminChatName ?? current.adminChatName ?? 'Admin')
+        .trim()
+        .slice(0, 40),
+      adminChatAvatar: String(patch.adminChatAvatar ?? current.adminChatAvatar ?? ''),
+      adminChatShowName:
+        typeof patch.adminChatShowName === 'boolean'
+          ? patch.adminChatShowName
+          : current.adminChatShowName !== false,
+      adminChatShowVerified:
+        typeof patch.adminChatShowVerified === 'boolean'
+          ? patch.adminChatShowVerified
+          : current.adminChatShowVerified !== false,
+      adminChatShowAvatar:
+        typeof patch.adminChatShowAvatar === 'boolean'
+          ? patch.adminChatShowAvatar
+          : current.adminChatShowAvatar !== false,
     };
     this.db
       .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
@@ -2502,6 +2671,143 @@ class ZavoraDatabase {
       pendingSubscriptions: Number(sys.pendingSubscriptions || 0),
       pendingAiHelp: Number(sys.pendingAiHelp || 0),
     };
+  }
+
+  // Real public counts from SQLite (ZERO fake data)
+  getPublicStats(): { totalVisitors: number; totalChats: number; totalMessages: number } {
+    const visitorsRow = this.db.prepare('SELECT COUNT(DISTINCT visitor_hash) AS c FROM visitor_sessions').get();
+    const chatsRow = this.db.prepare('SELECT COUNT(*) AS c FROM conversations').get();
+    const messagesRow = this.db.prepare('SELECT COUNT(*) AS c FROM message_events').get();
+    return {
+      totalVisitors: Number(visitorsRow?.c || 0),
+      totalChats: Number(chatsRow?.c || 0),
+      totalMessages: Number(messagesRow?.c || 0),
+    };
+  }
+
+  private mapUploadedGameRow(row: Record<string, unknown>): UploadedGameItem & {
+    storedFilename: string;
+    externalUrl: string;
+  } {
+    const id = String(row.id);
+    const kind: UploadedGameKind =
+      row.kind === 'html' ? 'html' : row.kind === 'url' ? 'url' : 'apk';
+    const externalUrl = String(row.external_url || '');
+    const storedFilename = String(row.stored_filename || '');
+    return {
+      id,
+      title: String(row.title || 'Game'),
+      emoji: String(row.emoji || '🎮'),
+      description: String(row.description || ''),
+      kind,
+      fileUrl: kind === 'url' ? externalUrl : `/api/public/games/${encodeURIComponent(id)}/file`,
+      fileSizeBytes: Number(row.file_size_bytes || 0),
+      downloadCount: Number(row.download_count || 0),
+      enabled: Number(row.enabled) === 1,
+      premiumOnly: Number(row.premium_only) === 1,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      storedFilename,
+      externalUrl,
+    };
+  }
+
+  listUploadedGames(includeDisabled = false): Array<
+    UploadedGameItem & { storedFilename: string; externalUrl: string }
+  > {
+    const sql = includeDisabled
+      ? 'SELECT * FROM uploaded_games ORDER BY created_at DESC'
+      : 'SELECT * FROM uploaded_games WHERE enabled = 1 ORDER BY created_at DESC';
+    const rows = this.db.prepare(sql).all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapUploadedGameRow(r));
+  }
+
+  getUploadedGame(id: string): (UploadedGameItem & { storedFilename: string; externalUrl: string }) | null {
+    const row = this.db.prepare('SELECT * FROM uploaded_games WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapUploadedGameRow(row) : null;
+  }
+
+  createUploadedGame(params: {
+    title: string;
+    emoji?: string;
+    description?: string;
+    kind: UploadedGameKind;
+    storedFilename?: string;
+    externalUrl?: string;
+    fileSizeBytes?: number;
+    enabled?: boolean;
+    premiumOnly?: boolean;
+  }) {
+    const id = `ug_${crypto.randomBytes(6).toString('hex')}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO uploaded_games (id, title, emoji, description, kind, stored_filename, external_url, file_size_bytes, download_count, enabled, premium_only, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        params.title.trim().slice(0, 64),
+        (params.emoji || '🎮').trim().slice(0, 8) || '🎮',
+        (params.description || '').trim().slice(0, 200),
+        params.kind,
+        (params.storedFilename || '').slice(0, 180),
+        (params.externalUrl || '').slice(0, 600),
+        Math.max(0, Math.floor(Number(params.fileSizeBytes || 0))),
+        params.enabled === false ? 0 : 1,
+        params.premiumOnly ? 1 : 0,
+        now,
+        now
+      );
+    return this.getUploadedGame(id)!;
+  }
+
+  updateUploadedGame(
+    id: string,
+    patch: Partial<{
+      title: string;
+      emoji: string;
+      description: string;
+      externalUrl: string;
+      enabled: boolean;
+      premiumOnly: boolean;
+    }>
+  ) {
+    const existing = this.getUploadedGame(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE uploaded_games
+         SET title = ?, emoji = ?, description = ?, external_url = ?, enabled = ?, premium_only = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        (patch.title !== undefined ? patch.title : existing.title).trim().slice(0, 64) || existing.title,
+        (patch.emoji !== undefined ? patch.emoji : existing.emoji).trim().slice(0, 8) || '🎮',
+        (patch.description !== undefined ? patch.description : existing.description).trim().slice(0, 200),
+        (patch.externalUrl !== undefined ? patch.externalUrl : existing.externalUrl).trim().slice(0, 600),
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        patch.premiumOnly !== undefined ? (patch.premiumOnly ? 1 : 0) : existing.premiumOnly ? 1 : 0,
+        now,
+        id
+      );
+    return this.getUploadedGame(id);
+  }
+
+  incrementUploadedGameDownload(id: string): void {
+    this.db
+      .prepare('UPDATE uploaded_games SET download_count = download_count + 1 WHERE id = ?')
+      .run(id);
+  }
+
+  deleteUploadedGame(id: string): (UploadedGameItem & { storedFilename: string; externalUrl: string }) | null {
+    const existing = this.getUploadedGame(id);
+    if (!existing) return null;
+    this.db.prepare('DELETE FROM uploaded_games WHERE id = ?').run(id);
+    return existing;
   }
 }
 

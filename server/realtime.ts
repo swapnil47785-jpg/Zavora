@@ -4,10 +4,12 @@ import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import type {
   ActiveGameState,
+  ActiveUploadedGameState,
   ChatGameItem,
   ChatLanguage,
   MatchPreferences,
   PartnerMeta,
+  UploadedGameKind,
 } from '../shared/types.js';
 import { db } from './db.js';
 import { synthesizeCuteFemaleVoice } from './ai.js';
@@ -80,6 +82,18 @@ interface BufferedMessage {
   replyTo?: { id: string; snippet: string; senderSessionId: string } | null;
 }
 
+interface ServerUploadedGameState {
+  id: string;
+  title: string;
+  emoji: string;
+  description: string;
+  kind: UploadedGameKind;
+  fileUrl: string;
+  fileSizeBytes: number;
+  premiumOnly: boolean;
+  startedBySessionId: string;
+}
+
 interface ActiveConversation {
   id: string;
   sessionA: string;
@@ -90,6 +104,7 @@ interface ActiveConversation {
   messages: BufferedMessage[];
   lastReportedBy: Set<string>;
   activeGame: ServerGameState | null;
+  activeUploadedGame: ServerUploadedGameState | null;
 }
 
 interface ClientSocketState {
@@ -315,6 +330,10 @@ export class RealtimeEngine {
       tickerSpeed: config.tickerSpeed || 'normal',
       voiceWarningEnabled: config.voiceWarningEnabled !== false,
       adminAutoRecognize: config.adminAutoRecognize !== false,
+      playableGamesEnabled: config.playableGamesEnabled !== false,
+      playableGamesPremiumOnly: Boolean(config.playableGamesPremiumOnly),
+      shareReminderEnabled: config.shareReminderEnabled !== false,
+      shareReminderThreshold: Number(config.shareReminderThreshold || 8),
     };
 
     for (const c of this.clients.values()) {
@@ -608,6 +627,19 @@ export class RealtimeEngine {
             conversationId: conv.id,
             partner: this.buildPartnerMeta(client, partner, conv.language as ChatLanguage),
           });
+          if (conv.activeGame) {
+            const role: 'A' | 'B' = conv.sessionA === sessionId ? 'A' : 'B';
+            this.send(ws, {
+              type: 'game:state',
+              game: this.serializeGameForRole(conv.activeGame, role),
+            });
+          }
+          if (conv.activeUploadedGame) {
+            this.send(ws, {
+              type: 'uploaded_game:state',
+              uploadedGame: this.serializeUploadedGameForClient(conv.activeUploadedGame, client),
+            });
+          }
           this.send(partner.ws, { type: 'partner:reconnected' });
         }
       }
@@ -915,6 +947,16 @@ export class RealtimeEngine {
         break;
       }
 
+      case 'uploaded_game:join': {
+        this.handleUploadedGameJoin(client, msg);
+        break;
+      }
+
+      case 'uploaded_game:leave': {
+        this.handleUploadedGameLeave(client);
+        break;
+      }
+
       default:
         break;
     }
@@ -1138,7 +1180,7 @@ export class RealtimeEngine {
       partner.countryCode === viewer.countryCode ||
       partner.countryCode === 'UN' ||
       viewer.countryCode === 'UN';
-    return {
+    const meta: PartnerMeta = {
       countryCode: partner.countryCode,
       countryName: partner.countryName,
       showCountry: !sameCountry,
@@ -1146,6 +1188,43 @@ export class RealtimeEngine {
       sharedInterests,
       sharedUniversity,
     };
+
+    // Expose Admin chat profile / Facebook-style blue verified badge ONLY when this partner is a verified Admin device
+    // AND the specific toggle is ON. When OFF, users receive zero admin metadata.
+    if (partner.deviceHash && db.isAdminBypassDevice(partner.deviceHash)) {
+      const cfg = db.getConfig();
+      if (cfg.adminChatShowName && (cfg.adminChatName || '').trim()) {
+        meta.displayName = cfg.adminChatName.trim().slice(0, 40);
+      }
+      if (cfg.adminChatShowAvatar && (cfg.adminChatAvatar || '').trim()) {
+        meta.avatarUrl = cfg.adminChatAvatar.trim();
+      }
+      if (cfg.adminChatShowVerified) {
+        meta.isVerified = true;
+      }
+    }
+
+    return meta;
+  }
+
+  public updateActiveAdminPartners() {
+    for (const conv of this.conversations.values()) {
+      const a = this.clients.get(conv.sessionA);
+      const b = this.clients.get(conv.sessionB);
+      if (!a || !b) continue;
+      if (a.deviceHash && db.isAdminBypassDevice(a.deviceHash) && b.connected && b.ws.readyState === WebSocket.OPEN) {
+        this.send(b.ws, {
+          type: 'partner:update',
+          partner: this.buildPartnerMeta(b, a, conv.language as ChatLanguage),
+        });
+      }
+      if (b.deviceHash && db.isAdminBypassDevice(b.deviceHash) && a.connected && a.ws.readyState === WebSocket.OPEN) {
+        this.send(a.ws, {
+          type: 'partner:update',
+          partner: this.buildPartnerMeta(a, b, conv.language as ChatLanguage),
+        });
+      }
+    }
   }
 
   private startConversation(a: ClientSocketState, b: ClientSocketState) {
@@ -1176,6 +1255,7 @@ export class RealtimeEngine {
       messages: [],
       lastReportedBy: new Set(),
       activeGame: null,
+      activeUploadedGame: null,
     };
     this.conversations.set(convId, conv);
     db.createConversation(convId, a.sessionId, b.sessionId, scope, language);
@@ -1281,7 +1361,10 @@ export class RealtimeEngine {
         warnings: violationCount,
       });
 
-      const threshold = Math.max(1, config.autoBanWarningThreshold || 1);
+      const threshold =
+        filter.rule === 'abusive' || filter.rule === 'banned_word'
+          ? 1
+          : Math.max(1, config.autoBanWarningThreshold || 1);
       const willBanNow = Boolean(shouldFlag && config.autoBanEnabled && violationCount >= threshold);
       const remaining = Math.max(0, threshold - violationCount);
       const bnWarning =
@@ -1505,9 +1588,10 @@ export class RealtimeEngine {
     const partnerId = conv.sessionA === initiatorSessionId ? conv.sessionB : conv.sessionA;
     const partner = this.clients.get(partnerId);
 
-    // Clear conversation and any active game from memory (zero history for unreported casual chats!)
+    // Clear conversation and any active games from memory (zero history for unreported casual chats!)
     conv.messages.length = 0;
     conv.activeGame = null;
+    conv.activeUploadedGame = null;
     this.conversations.delete(convId);
     db.endConversation(convId, reason);
 
@@ -1669,6 +1753,129 @@ export class RealtimeEngine {
     }
   }
 
+  private canAccessUploadedGame(deviceHash: string, itemPremiumOnly: boolean): boolean {
+    const config = db.getConfig();
+    if (!config.subscriptionEnabled) return true;
+    if (!config.playableGamesPremiumOnly && !itemPremiumOnly) return true;
+    if (!deviceHash) return false;
+    if (db.isAdminBypassDevice(deviceHash)) return true;
+    return db.getSubscriptionStatus(deviceHash).active;
+  }
+
+  private serializeUploadedGameForClient(
+    g: ServerUploadedGameState,
+    client: ClientSocketState
+  ): ActiveUploadedGameState {
+    const config = db.getConfig();
+    const unlocked = this.canAccessUploadedGame(client.deviceHash, g.premiumOnly);
+    return {
+      id: g.id,
+      title: g.title,
+      emoji: g.emoji,
+      description: g.description,
+      kind: g.kind,
+      fileUrl: unlocked ? g.fileUrl : '',
+      fileSizeBytes: g.fileSizeBytes,
+      startedByMe: g.startedBySessionId === client.sessionId,
+      premiumOnly: g.premiumOnly || Boolean(config.subscriptionEnabled && config.playableGamesPremiumOnly),
+      locked: !unlocked,
+    };
+  }
+
+  private emitUploadedGameState(conv: ActiveConversation) {
+    if (!conv.activeUploadedGame) return;
+    const clientA = this.clients.get(conv.sessionA);
+    const clientB = this.clients.get(conv.sessionB);
+    if (clientA && clientA.connected) {
+      this.send(clientA.ws, {
+        type: 'uploaded_game:state',
+        uploadedGame: this.serializeUploadedGameForClient(conv.activeUploadedGame, clientA),
+      });
+    }
+    if (clientB && clientB.connected) {
+      this.send(clientB.ws, {
+        type: 'uploaded_game:state',
+        uploadedGame: this.serializeUploadedGameForClient(conv.activeUploadedGame, clientB),
+      });
+    }
+  }
+
+  private handleUploadedGameJoin(client: ClientSocketState, msg: Record<string, unknown>) {
+    if (!client.conversationId) return;
+    const conv = this.conversations.get(client.conversationId);
+    if (!conv) return;
+
+    const config = db.getConfig();
+    if (config.playableGamesEnabled === false) {
+      this.send(client.ws, { type: 'error', message: 'Uploaded games are currently turned off.' });
+      return;
+    }
+
+    const uploadedGameId = typeof msg.uploadedGameId === 'string' ? msg.uploadedGameId.trim() : '';
+    if (!uploadedGameId) return;
+    const game = db.getUploadedGame(uploadedGameId);
+    if (!game || !game.enabled) {
+      this.send(client.ws, { type: 'error', message: 'This game is currently unavailable.' });
+      return;
+    }
+
+    if (!this.canAccessUploadedGame(client.deviceHash, game.premiumOnly)) {
+      this.send(client.ws, {
+        type: 'chat:feature_locked',
+        feature: 'game',
+        reason: 'Upgrade to Premium to play this game.',
+        openUpgrade: true,
+        subscription: db.getSubscriptionStatus(client.deviceHash),
+      });
+      return;
+    }
+
+    // Close any active built-in mini-game so only one game runs at a time
+    if (conv.activeGame) {
+      conv.activeGame = null;
+      const clientA = this.clients.get(conv.sessionA);
+      const clientB = this.clients.get(conv.sessionB);
+      if (clientA?.connected) this.send(clientA.ws, { type: 'game:closed', reason: '' });
+      if (clientB?.connected) this.send(clientB.ws, { type: 'game:closed', reason: '' });
+    }
+
+    conv.activeUploadedGame = {
+      id: game.id,
+      title: game.title,
+      emoji: game.emoji,
+      description: game.description,
+      kind: game.kind,
+      fileUrl: game.fileUrl,
+      fileSizeBytes: game.fileSizeBytes,
+      premiumOnly: game.premiumOnly,
+      startedBySessionId: client.sessionId,
+    };
+
+    if (game.kind !== 'apk') {
+      db.incrementUploadedGameDownload(game.id);
+    }
+    this.emitUploadedGameState(conv);
+  }
+
+  private handleUploadedGameLeave(client: ClientSocketState) {
+    if (!client.conversationId) return;
+    const conv = this.conversations.get(client.conversationId);
+    if (!conv || !conv.activeUploadedGame) return;
+    const title = conv.activeUploadedGame.title;
+    conv.activeUploadedGame = null;
+    const partner = this.getActivePartner(client);
+    this.send(client.ws, {
+      type: 'uploaded_game:closed',
+      reason: `Closed ${title}.`,
+    });
+    if (partner && partner.connected) {
+      this.send(partner.ws, {
+        type: 'uploaded_game:closed',
+        reason: `Stranger exited ${title}. Game closed automatically.`,
+      });
+    }
+  }
+
   private handleGameInvite(client: ClientSocketState, msg: Record<string, unknown>) {
     if (!client.conversationId) return;
     const conv = this.conversations.get(client.conversationId);
@@ -1721,7 +1928,8 @@ export class RealtimeEngine {
       title: gameDef.title,
       emoji: gameDef.emoji,
       type: gameDef.type,
-      status: isInstantPrompt ? 'active' : 'pending',
+      // Auto-join both players immediately when either user starts a game
+      status: 'active',
       initiatorRole: myRole,
       starterRole: myRole,
       turn: gameDef.type === 'tic_tac_toe' ? myRole : null,
@@ -1742,6 +1950,15 @@ export class RealtimeEngine {
 
     if (isInstantPrompt) {
       this.drawNextPrompt(state);
+    }
+
+    // Close any active uploaded game so only one game runs cleanly at a time
+    if (conv.activeUploadedGame) {
+      conv.activeUploadedGame = null;
+      const clientA = this.clients.get(conv.sessionA);
+      const clientB = this.clients.get(conv.sessionB);
+      if (clientA?.connected) this.send(clientA.ws, { type: 'uploaded_game:closed', reason: '' });
+      if (clientB?.connected) this.send(clientB.ws, { type: 'uploaded_game:closed', reason: '' });
     }
 
     conv.activeGame = state;

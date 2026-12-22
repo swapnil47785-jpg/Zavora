@@ -68,6 +68,39 @@ export interface SiteConfig {
   adminAiTone: 'best_friend' | 'loyal_partner' | 'respectful_assistant';
   adminAiLanguage: 'auto' | 'bn' | 'banglish' | 'en';
   adminProfileNotes: string;
+  playableGamesEnabled: boolean;
+  playableGamesPremiumOnly: boolean;
+  shareEnabled: boolean;
+  shareLinkUrl: string;
+  sharePreviewTitle: string;
+  sharePreviewDescription: string;
+  sharePreviewImage: string;
+  shareVoiceText: string;
+  shareReminderEnabled: boolean;
+  shareReminderThreshold: number;
+  adminChatName: string;
+  adminChatAvatar: string;
+  adminChatShowName: boolean;
+  adminChatShowVerified: boolean;
+  adminChatShowAvatar: boolean;
+}
+
+export type UploadedGameKind = 'apk' | 'html' | 'url';
+
+export interface UploadedGameItem {
+  id: string;
+  title: string;
+  emoji: string;
+  description: string;
+  kind: UploadedGameKind;
+  fileUrl: string;
+  fileSizeBytes: number;
+  downloadCount: number;
+  enabled: boolean;
+  premiumOnly: boolean;
+  locked?: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export type ChatGameType =
@@ -112,6 +145,19 @@ export interface ActiveGameState {
   optionB?: string;
   roundResult?: 'win' | 'lose' | 'draw' | null;
   resultText?: string;
+}
+
+export interface ActiveUploadedGameState {
+  id: string;
+  title: string;
+  emoji: string;
+  description: string;
+  kind: UploadedGameKind;
+  fileUrl: string;
+  fileSizeBytes: number;
+  startedByMe: boolean;
+  premiumOnly: boolean;
+  locked?: boolean;
 }
 
 export interface SubscriptionPlan {
@@ -195,6 +241,16 @@ export interface PublicBootstrap {
     | 'tickerSpeed'
     | 'voiceWarningEnabled'
     | 'adminAutoRecognize'
+    | 'playableGamesEnabled'
+    | 'playableGamesPremiumOnly'
+    | 'shareEnabled'
+    | 'shareLinkUrl'
+    | 'sharePreviewTitle'
+    | 'sharePreviewDescription'
+    | 'sharePreviewImage'
+    | 'shareVoiceText'
+    | 'shareReminderEnabled'
+    | 'shareReminderThreshold'
   >;
   isAdmin?: boolean;
   visitorCountryCode: string;
@@ -203,6 +259,9 @@ export interface PublicBootstrap {
   strangersOnlineCount: number;
   activeConversations: number;
   waitingCount: number;
+  totalVisitors?: number;
+  totalChats?: number;
+  totalMessages?: number;
   notices: NoticeItem[];
   ban: ActiveBanInfo | null;
   subscription: PublicSubscriptionStatus;
@@ -254,6 +313,9 @@ export interface PartnerMeta {
   language: ChatLanguage;
   sharedInterests: string[];
   sharedUniversity: string | null;
+  displayName?: string | null;
+  avatarUrl?: string | null;
+  isVerified?: boolean;
 }
 
 export interface AdminStatsSummary {

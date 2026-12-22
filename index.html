@@ -3,12 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>ZAVORA — Anonymous One-to-One Text Chat</title>
-    <meta name="description" content="Anonymous real-time one-to-one text chat platform with zero-history casual conversations, voluntary matching preferences, automated safety filters, and a private administration console." />
-    <meta property="og:title" content="ZAVORA — Anonymous One-to-One Text Chat" />
-    <meta property="og:description" content="Anonymous real-time one-to-one text chat platform with zero-history casual conversations, voluntary matching preferences, automated safety filters, and a private administration console." />
+    <title>ZAVORA — Anonymous Chat &amp; Live 2-Player Games</title>
+    <meta name="description" content="Talk to one random stranger instantly. Text only, no signup, zero chat history, and live 2-player games directly inside chat." />
+    <meta property="og:site_name" content="ZAVORA" />
+    <meta property="og:title" content="ZAVORA — Anonymous Chat &amp; Live 2-Player Games" />
+    <meta property="og:description" content="Talk to one random stranger instantly. Text only, no signup, zero chat history, and live 2-player games directly inside chat." />
     <meta property="og:type" content="website" />
+    <meta property="og:image" content="/og-preview.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ZAVORA — Anonymous Chat &amp; Live 2-Player Games" />
+    <meta name="twitter:description" content="Talk to one random stranger instantly. Text only, no signup, zero chat history, and live 2-player games directly inside chat." />
+    <meta name="twitter:image" content="/og-preview.jpg" />
+    <script type="application/ld+json">
+      {"@context":"https://schema.org","@type":"WebApplication","name":"ZAVORA","applicationCategory":"SocialNetworkingApplication","operatingSystem":"All","description":"Talk to one random stranger instantly with zero chat history and live 2-player games inside chat.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+    </script>
     <meta name="theme-color" content="#F3F6F6" />
     <script>
       (function () {
@@ -27,8 +37,8 @@
           var cachedP = pRaw ? JSON.parse(pRaw) : null;
           var p = (serverP && typeof serverP === 'object') ? {
             defaultTheme: serverP.defaultTheme === 'dark' ? 'dark' : 'light',
-            accentColor: normHex(serverP.accentColor, '#0E6F78'),
-            accentColorDark: normHex(serverP.accentColorDark, '#2FA8B2'),
+            accentColor: normHex(serverP.accentColor, '#00F0FF'),
+            accentColorDark: normHex(serverP.accentColorDark, '#00E5F5'),
           } : cachedP;
           if (serverP && typeof serverP === 'object') {
             localStorage.setItem('zavora_palette', JSON.stringify(p));
@@ -48,20 +58,20 @@
           if (isDark) document.documentElement.classList.add('dark');
           else document.documentElement.classList.remove('dark');
           var hex = isDark
-            ? normHex(p && p.accentColorDark, '#2FA8B2')
-            : normHex(p && p.accentColor, '#0E6F78');
+            ? normHex(p && p.accentColorDark, '#00E5F5')
+            : normHex(p && p.accentColor, '#00F0FF');
           var n = hex.slice(1);
           var r = parseInt(n.slice(0, 2), 16);
           var g = parseInt(n.slice(2, 4), 16);
           var b = parseInt(n.slice(4, 6), 16);
-          var hr = isDark ? Math.min(255, Math.round(r + (255 - r) * 0.16)) : Math.max(0, Math.round(r * 0.82));
-          var hg = isDark ? Math.min(255, Math.round(g + (255 - g) * 0.16)) : Math.max(0, Math.round(g * 0.82));
-          var hb = isDark ? Math.min(255, Math.round(b + (255 - b) * 0.16)) : Math.max(0, Math.round(b * 0.82));
+          var hr = isDark ? Math.min(255, Math.round(r + (255 - r) * 0.16)) : Math.max(0, Math.round(r * 0.89));
+          var hg = isDark ? Math.min(255, Math.round(g + (255 - g) * 0.16)) : Math.max(0, Math.round(g * 0.89));
+          var hb = isDark ? Math.min(255, Math.round(b + (255 - b) * 0.16)) : Math.max(0, Math.round(b * 0.89));
           var toH = function (v) { return v.toString(16).padStart(2, '0'); };
           var root = document.documentElement.style;
           root.setProperty('--zavora-accent', hex);
           root.setProperty('--zavora-accent-hover', '#' + toH(hr) + toH(hg) + toH(hb));
-          root.setProperty('--zavora-accent-soft', 'rgba(' + r + ',' + g + ',' + b + ',' + (isDark ? 0.18 : 0.1) + ')');
+          root.setProperty('--zavora-accent-soft', 'rgba(' + r + ',' + g + ',' + b + ',' + (isDark ? 0.16 : 0.12) + ')');
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.setAttribute('content', isDark ? '#0A0F13' : '#F3F6F6');
         } catch (e) {}
