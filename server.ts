@@ -857,6 +857,26 @@ app.put('/api/admin/config', requireAdmin, (req: AdminAuthedRequest, res) => {
     ...(typeof body.adminAutoRecognize === 'boolean'
       ? { adminAutoRecognize: body.adminAutoRecognize }
       : {}),
+    ...(typeof body.adminProfileName === 'string'
+      ? { adminProfileName: body.adminProfileName.trim().slice(0, 60) }
+      : {}),
+    ...(typeof body.adminProfileNickname === 'string'
+      ? { adminProfileNickname: body.adminProfileNickname.trim().slice(0, 40) }
+      : {}),
+    ...(body.adminAiTone === 'best_friend' ||
+    body.adminAiTone === 'loyal_partner' ||
+    body.adminAiTone === 'respectful_assistant'
+      ? { adminAiTone: body.adminAiTone }
+      : {}),
+    ...(body.adminAiLanguage === 'auto' ||
+    body.adminAiLanguage === 'bn' ||
+    body.adminAiLanguage === 'banglish' ||
+    body.adminAiLanguage === 'en'
+      ? { adminAiLanguage: body.adminAiLanguage }
+      : {}),
+    ...(typeof body.adminProfileNotes === 'string'
+      ? { adminProfileNotes: body.adminProfileNotes.trim().slice(0, 1200) }
+      : {}),
   };
 
   const updated = db.updateConfig(safePatch);

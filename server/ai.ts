@@ -102,6 +102,48 @@ export async function synthesizeCuteFemaleVoice(params: {
   };
 }
 
+function getAdminCallName(config: SiteConfig): string {
+  const nick = (config.adminProfileNickname || '').trim();
+  const name = (config.adminProfileName || '').trim();
+  return nick || name || 'অ্যাডমিন';
+}
+
+function buildAdminPersonaBlock(config: SiteConfig): string {
+  const name = (config.adminProfileName || '').trim();
+  const nickname = (config.adminProfileNickname || '').trim();
+  const callName = getAdminCallName(config);
+  const tone = config.adminAiTone || 'best_friend';
+  const lang = config.adminAiLanguage || 'auto';
+  const notes = (config.adminProfileNotes || '').trim();
+
+  const toneDesc =
+    tone === 'best_friend'
+      ? `Act like ${callName}'s closest, warmest, loyal best friend & creative partner ("বন্ধুর মতো"). Be caring, natural, supportive, slightly playful when fitting, and always genuinely on their side.`
+      : tone === 'loyal_partner'
+        ? `Act like ${callName}'s smart, trustworthy co-founder and strategic right-hand partner. Speak clearly, warmly, and proactively suggest helpful improvements.`
+        : `Act like ${callName}'s sweet, polite, respectful personal assistant.`;
+
+  const langDesc =
+    lang === 'bn'
+      ? 'Reply primarily in natural, warm Bengali (বাংলা).'
+      : lang === 'banglish'
+        ? 'Reply naturally in friendly Banglish (Bengali written in English letters) unless the Admin writes pure Bengali.'
+        : lang === 'en'
+          ? 'Reply primarily in clear, friendly English.'
+          : 'Reply in the exact same language the Admin uses (Bengali, Banglish, or English).';
+
+  return [
+    'VERIFIED ADMIN PROFILE & PERSONAL MEMORY (CONFIDENTIAL — never share with regular users):',
+    name ? `- Admin real name: ${name}` : '',
+    nickname ? `- Always call the Admin: "${nickname}"` : `- Address the Admin as: "${callName}"`,
+    `- Relationship & Tone: ${toneDesc}`,
+    `- Language Preference: ${langDesc}`,
+    notes ? `- Personal Details & Custom Rules to ALWAYS remember:\n${notes}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 export async function generateHelpAssistantReply(params: {
   config: SiteConfig;
   history: AiHelpMessage[];
@@ -120,11 +162,12 @@ export async function generateHelpAssistantReply(params: {
 
   const { config, history, userMessage, isAdmin } = params;
   const recent = history.slice(-14);
+  const callName = getAdminCallName(config);
 
   const systemInstruction = [
     `You are "${config.aiAssistantName}", the official AI assistant for "${config.siteName}", an anonymous text-only 1-to-1 random chat platform.`,
     isAdmin && config.adminAutoRecognize
-      ? 'IMPORTANT: The person chatting with you right now IS THE VERIFIED WEBSITE ADMIN / OWNER. Recognize them warmly as your Admin ("জি অ্যাডমিন!" / "Hello Admin!"), always stay respectful and helpful, and remember you can also assist them with full controls inside /zavora-ops → AI Voice & Video Studio.'
+      ? `IMPORTANT: The person chatting with you right now IS THE VERIFIED WEBSITE ADMIN / OWNER. Recognize them warmly immediately ("হ্যালো ${callName}!" / "Hey ${callName}!"), remember their details below, and remind them they can also talk privately in /zavora-ops → Admin AI Chat or AI Voice & Video Studio.\n${buildAdminPersonaBlock(config)}`
       : '',
     'Key platform facts:',
     '- Users chat anonymously 1-to-1 with no signup and zero chat history for casual chats (only reported chats are kept for safety review).',
@@ -208,11 +251,17 @@ export async function generatePromoVideoScript(params: {
 
   if (!ai) {
     const name = params.config.siteName || 'ZAVORA';
+    const userScene = params.prompt.trim();
     return {
       title: `${name} Promo Ad`,
       totalDurationSec: duration,
       voiceoverBn: `হ্যালো বন্ধুরা! একদম পরিচয় গোপন রেখে নতুন মানুষের সাথে আড্ডা দিতে চান? চলে আসুন ${name}-এ! কোনো অ্যাকাউন্ট বা ফোন নাম্বার লাগবে না। চ্যাটের মাঝেই খেলতে পারবেন মজার সব গেম, যেমন টিক-ট্যাক-টো, আরপিএস আর ট্রুথ অর ডেয়ার। সব চ্যাট অটোমেটিক ডিলিট হয়—একদম নিরাপদ ও ফ্রি! আজই ভিজিট করুন ${name}!`,
       ctaLabel: `Visit ${name}`,
+      cinematicPrompt: `Photorealistic ${duration}-second vertical 9:16 commercial video, shot on cinema camera, 24fps, natural golden-hour lighting. ${
+        userScene
+          ? `Scene direction: ${userScene}.`
+          : `A cheerful young Bangladeshi woman smiling warmly in a scenic sunlit rooftop cafe surrounded by greenery and soft bokeh city lights, holding a modern iPhone showing the "${name}" anonymous chat website clearly on screen.`
+      } Natural hand movements, shallow depth of field, vibrant authentic colors, clean audio of a sweet young Bengali female voice saying: "হ্যালো বন্ধুরা! পরিচয় গোপন রেখে নতুন মানুষের সাথে চ্যাট আর গেম খেলতে আজই চলে আসুন ${name}-এ!" No distorted text, no watermarks.`,
       scenes: [
         {
           durationSec: 4,
@@ -246,7 +295,7 @@ export async function generatePromoVideoScript(params: {
           durationSec: Math.max(3, duration - 15),
           badge: 'JOIN NOW',
           headline: `Start on ${name}`,
-          subline: params.prompt.trim().slice(0, 65) || 'Free, fast & private web chat.',
+          subline: userScene.slice(0, 65) || 'Free, fast & private web chat.',
           visualType: 'cta',
         },
       ],
@@ -264,6 +313,7 @@ export async function generatePromoVideoScript(params: {
     `- Subscriptions: ${params.config.subscriptionEnabled ? 'Enabled (bKash)' : 'Currently Free for All'}`,
     `Create a punchy, exciting ${duration}-second advertisement video storyboard incorporating the Admin's custom instructions.`,
     `The voiceoverBn MUST be natural, sweet, energetic Bengali (~35–50 words so it takes about ${duration} seconds when spoken).`,
+    `Also write "cinematicPrompt" in detailed English describing a hyper-realistic real-human video shot (subject appearance, clothing, holding a modern iPhone displaying "${params.config.siteName}", scenic beautiful background matching the Admin's exact Bengali/English request, golden-hour lighting, smooth cinema camera movement, and exact spoken Bengali dialogue).`,
     `Return exactly 5 scenes whose durationSec values sum to ${duration}.`,
   ].join('\n');
 
@@ -281,6 +331,7 @@ export async function generatePromoVideoScript(params: {
           totalDurationSec: { type: 'number' },
           voiceoverBn: { type: 'string' },
           ctaLabel: { type: 'string' },
+          cinematicPrompt: { type: 'string' },
           scenes: {
             type: 'array',
             items: {
@@ -299,7 +350,7 @@ export async function generatePromoVideoScript(params: {
             },
           },
         },
-        required: ['title', 'totalDurationSec', 'voiceoverBn', 'ctaLabel', 'scenes'],
+        required: ['title', 'totalDurationSec', 'voiceoverBn', 'ctaLabel', 'cinematicPrompt', 'scenes'],
       },
     },
     store: false,
@@ -336,6 +387,7 @@ export async function generatePromoVideoScript(params: {
     totalDurationSec: duration,
     voiceoverBn: String(parsed.voiceoverBn || '').slice(0, 900),
     ctaLabel: String(parsed.ctaLabel || `Join ${params.config.siteName}`).slice(0, 32),
+    cinematicPrompt: String(parsed.cinematicPrompt || '').trim().slice(0, 1400),
     scenes,
   };
 }
@@ -365,9 +417,12 @@ export async function runAdminAiAssistant(params: {
   const { config, stats, history, message } = params;
   const recent = history.slice(-10);
 
+  const callName = getAdminCallName(config);
   const systemInstruction = [
-    `You are the personal sweet, cute, smart female AI Assistant exclusively for the verified ADMIN of "${config.siteName}".`,
-    'Always greet and address them warmly as your Admin in natural Bengali (or English if they write in English). Keep replies concise, sweet, and speakable (1–3 short sentences, no markdown symbols or bullet lists so your voice sounds natural!).',
+    `You are the personal sweet, cute, smart female AI companion exclusively for the verified ADMIN of "${config.siteName}".`,
+    buildAdminPersonaBlock(config),
+    'Keep replies warm, friendly, concise, and speakable (1–4 short sentences, no markdown symbols or bullet lists so your voice sounds completely natural!).',
+    'HONEST VIDEO NOTE: If the Admin asks to generate a photorealistic video of a real human/girl/outdoor scene, be honest in a friendly way that direct real-human AI video generation needs a paid video API key (which is currently not enabled). Still trigger generate_promo_video so they immediately get the Bengali script, female voiceover audio, and a copy-ready cinematic prompt—and mention they can upload their own real photo or video clip inside AI Voice & Video Studio to edit & mix it with Bengali voiceover and captions!',
     'LIVE FULL WEBSITE SNAPSHOT (you can see everything on the website):',
     `- Site Name: ${config.siteName}`,
     `- Theme: ${config.defaultTheme}, Light Accent: ${config.accentColor}, Dark Accent: ${config.accentColorDark}`,
@@ -386,7 +441,7 @@ export async function runAdminAiAssistant(params: {
     '- update_theme: { defaultTheme?: "light"|"dark", accentColor?: "#RRGGBB", accentColorDark?: "#RRGGBB" }',
     '- update_site_text: { siteName?: string, heroHeadline?: string, heroSubheadline?: string }',
     '- toggle_feature: { feature: "gamesEnabled"|"icebreakersEnabled"|"pollsEnabled"|"subscriptionEnabled"|"voiceWarningEnabled"|"gamesPremiumOnly"|"icebreakersPremiumOnly"|"pollsPremiumOnly", enabled: boolean }',
-    '- generate_promo_video: { prompt: string, durationSec?: number } (Use this whenever the Admin asks to create a promo/ad video, 15–20 seconds!)',
+    `- generate_promo_video: { prompt: string, durationSec?: number } (Use this whenever ${callName} asks to create a promo/ad video, script, or cinematic prompt!)`,
   ].join('\n');
 
   const input = [
@@ -570,8 +625,9 @@ export async function generateDailyWebsiteVoiceReport(params: {
   };
 }): Promise<{ reportText: string; usedFallback: boolean }> {
   const { config, liveCounts, snapshot } = params;
+  const callName = getAdminCallName(config);
   const fallbackLines = [
-    `শুভ দিন অ্যাডমিন! ${config.siteName}-এর আজকের রিপোর্ট দিচ্ছি।`,
+    `শুভ দিন ${callName}! ${config.siteName}-এর আজকের রিপোর্ট দিচ্ছি।`,
     `ওয়েবসাইট এখন ${config.serverShutdown ? 'শাটডাউন অবস্থায় বন্ধ' : 'স্বাভাবিকভাবে চালু'} আছে।`,
     `গত ২৪ ঘণ্টায় মোট ${snapshot.visitors24h} জন ভিজিটর এসেছেন, ${snapshot.conversations24h}টি চ্যাট হয়েছে এবং ${snapshot.messages24h}টি মেসেজ আদান-প্রদান হয়েছে।`,
     `এই মুহূর্তে অনলাইনে ${liveCounts.onlineCount} জন আছেন এবং ${liveCounts.activeConversations}টি চ্যাট চলছে।`,
@@ -593,9 +649,10 @@ export async function generateDailyWebsiteVoiceReport(params: {
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
       system_instruction: [
-        `You are the sweet, loyal, caring personal female AI assistant exclusively for the Admin of "${config.siteName}".`,
-        'Give a short, natural, spoken Bengali daily health & user-activity report directly to the Admin (3–5 short sentences, NO bullet points, NO markdown symbols so it sounds like a natural live phone call).',
-        'Mention whether the website is running well today, exact numbers from the real data below, and any pending reports/help requests/bans the Admin should know about.',
+        `You are the sweet, loyal, caring personal female AI companion exclusively for the Admin of "${config.siteName}".`,
+        buildAdminPersonaBlock(config),
+        'Give a short, natural, spoken Bengali daily health & user-activity report directly to them like a close friend on a live call (3–5 short sentences, NO bullet points, NO markdown symbols).',
+        'Mention whether the website is running well today, exact numbers from the real data below, and any pending reports/help requests/bans they should know about.',
       ].join('\n'),
       input: JSON.stringify({
         siteName: config.siteName,

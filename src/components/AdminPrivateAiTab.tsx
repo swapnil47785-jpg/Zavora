@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { SiteConfig } from '../../shared/types.js';
 import { playBase64Audio, speakSweetFemaleFallback, stopActiveVoice } from '../lib/voice.js';
+import { AdminProfileCard } from './AdminProfileCard.js';
 
 interface AdminPrivateAiTabProps {
   config: SiteConfig | null;
@@ -451,6 +452,14 @@ export function AdminPrivateAiTab({
           )}
         </div>
       </div>
+
+      {/* Personal Admin Profile & Friend Memory */}
+      <AdminProfileCard
+        config={config}
+        authFetch={authFetch}
+        onConfigUpdated={onConfigUpdated}
+        showToast={showToast}
+      />
 
       {/* Live Website Status Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">

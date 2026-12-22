@@ -169,6 +169,11 @@ const DEFAULT_CONFIG: SiteConfig = {
   tickerSpeed: 'normal',
   voiceWarningEnabled: true,
   adminAutoRecognize: true,
+  adminProfileName: '',
+  adminProfileNickname: '',
+  adminAiTone: 'best_friend',
+  adminAiLanguage: 'auto',
+  adminProfileNotes: '',
 };
 
 export interface DbAdminUser {
@@ -623,6 +628,35 @@ class ZavoraDatabase {
         .run(new Date().toISOString());
     }
 
+    const migrationV10 = this.db
+      .prepare('SELECT version FROM schema_migrations WHERE version = 10')
+      .get();
+    if (!migrationV10) {
+      const cfgRow = this.db.prepare('SELECT config_json FROM site_config WHERE id = 1').get();
+      if (cfgRow && typeof cfgRow.config_json === 'string') {
+        try {
+          const parsed = JSON.parse(cfgRow.config_json) as Record<string, unknown>;
+          if (typeof parsed.adminProfileName !== 'string') parsed.adminProfileName = '';
+          if (typeof parsed.adminProfileNickname !== 'string') parsed.adminProfileNickname = '';
+          if (!['best_friend', 'loyal_partner', 'respectful_assistant'].includes(String(parsed.adminAiTone))) {
+            parsed.adminAiTone = 'best_friend';
+          }
+          if (!['auto', 'bn', 'banglish', 'en'].includes(String(parsed.adminAiLanguage))) {
+            parsed.adminAiLanguage = 'auto';
+          }
+          if (typeof parsed.adminProfileNotes !== 'string') parsed.adminProfileNotes = '';
+          this.db
+            .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')
+            .run(JSON.stringify(parsed), new Date().toISOString());
+        } catch {
+          // ignore malformed config
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (10, ?)')
+        .run(new Date().toISOString());
+    }
+
     // Reset stale online flags on server boot and run retention cleanup
     this.db.prepare('UPDATE visitor_sessions SET is_online = 0').run();
     this.runRetentionCleanup();
@@ -742,6 +776,28 @@ class ZavoraDatabase {
         typeof patch.adminAutoRecognize === 'boolean'
           ? patch.adminAutoRecognize
           : current.adminAutoRecognize,
+      adminProfileName: String(patch.adminProfileName ?? current.adminProfileName ?? '')
+        .trim()
+        .slice(0, 60),
+      adminProfileNickname: String(patch.adminProfileNickname ?? current.adminProfileNickname ?? '')
+        .trim()
+        .slice(0, 40),
+      adminAiTone:
+        patch.adminAiTone === 'best_friend' ||
+        patch.adminAiTone === 'loyal_partner' ||
+        patch.adminAiTone === 'respectful_assistant'
+          ? patch.adminAiTone
+          : current.adminAiTone || 'best_friend',
+      adminAiLanguage:
+        patch.adminAiLanguage === 'auto' ||
+        patch.adminAiLanguage === 'bn' ||
+        patch.adminAiLanguage === 'banglish' ||
+        patch.adminAiLanguage === 'en'
+          ? patch.adminAiLanguage
+          : current.adminAiLanguage || 'auto',
+      adminProfileNotes: String(patch.adminProfileNotes ?? current.adminProfileNotes ?? '')
+        .trim()
+        .slice(0, 1200),
     };
     this.db
       .prepare('UPDATE site_config SET config_json = ?, updated_at = ? WHERE id = 1')

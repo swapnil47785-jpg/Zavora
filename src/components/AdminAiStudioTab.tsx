@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   Download,
   Film,
   Image as ImageIcon,
+  Info,
   Loader2,
   Megaphone,
   Mic,
@@ -13,11 +15,14 @@ import {
   Send,
   Sparkles,
   Square,
+  Upload,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type { AdminAiActionResult, PromoVideoScene, PromoVideoScript, SiteConfig } from '../../shared/types.js';
 import { base64ToBlob, playBase64Audio, speakSweetFemaleFallback, stopActiveVoice } from '../lib/voice.js';
+import { AdminProfileCard } from './AdminProfileCard.js';
 
 interface AdminAiStudioTabProps {
   config: SiteConfig | null;
@@ -99,6 +104,26 @@ function drawWrappedText(
   lines.forEach((l, i) => ctx.fillText(l, x, startY + i * lineHeight));
 }
 
+type MediaFilterMode = 'natural' | 'warm' | 'cool' | 'contrast';
+
+function drawCoverMedia(
+  ctx: CanvasRenderingContext2D,
+  source: HTMLImageElement | HTMLVideoElement,
+  srcW: number,
+  srcH: number,
+  canvasW: number,
+  canvasH: number,
+  zoom: number
+) {
+  if (!srcW || !srcH) return;
+  const scale = Math.max(canvasW / srcW, canvasH / srcH) * zoom;
+  const drawW = srcW * scale;
+  const drawH = srcH * scale;
+  const dx = (canvasW - drawW) / 2;
+  const dy = (canvasH - drawH) / 2;
+  ctx.drawImage(source, dx, dy, drawW, drawH);
+}
+
 function drawSceneFrame(params: {
   ctx: CanvasRenderingContext2D;
   w: number;
@@ -109,44 +134,87 @@ function drawSceneFrame(params: {
   sceneProgress: number; // 0..1
   config: SiteConfig;
   ctaLabel: string;
+  bgImage?: HTMLImageElement | null;
+  bgVideo?: HTMLVideoElement | null;
+  mediaFilter?: MediaFilterMode;
+  showCardOverlay?: boolean;
 }) {
-  const { ctx, w, h, t, totalDuration, scene, sceneProgress, config, ctaLabel } = params;
+  const {
+    ctx,
+    w,
+    h,
+    t,
+    totalDuration,
+    scene,
+    sceneProgress,
+    config,
+    ctaLabel,
+    bgImage,
+    bgVideo,
+    mediaFilter = 'natural',
+    showCardOverlay = true,
+  } = params;
   const accent = config.accentColor || '#0E6F78';
   const accentDark = config.accentColorDark || '#2FA8B2';
   const siteName = config.siteName || 'ZAVORA';
   const isVertical = h > w;
+  const hasRealMedia = Boolean(bgImage || (bgVideo && bgVideo.readyState >= 2));
 
-  // Dynamic website-matched backdrop gradient
-  const grad = ctx.createLinearGradient(0, 0, w, h);
-  grad.addColorStop(0, '#071015');
-  grad.addColorStop(0.5, '#0D1E26');
-  grad.addColorStop(1, '#071317');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, w, h);
+  if (hasRealMedia) {
+    ctx.save();
+    if (mediaFilter === 'warm') ctx.filter = 'contrast(1.06) saturate(1.18) sepia(0.14)';
+    else if (mediaFilter === 'cool') ctx.filter = 'contrast(1.08) saturate(1.12) hue-rotate(-10deg)';
+    else if (mediaFilter === 'contrast') ctx.filter = 'contrast(1.2) brightness(0.9) saturate(1.08)';
+    else ctx.filter = 'none';
 
-  // Subtle moving dot grid matching the real website dot background
-  const dotSpacing = isVertical ? 36 : 40;
-  const offsetX = (t * 14) % dotSpacing;
-  const offsetY = (t * 10) % dotSpacing;
-  ctx.fillStyle = 'rgba(255,255,255,0.06)';
-  for (let gx = -dotSpacing + offsetX; gx < w + dotSpacing; gx += dotSpacing) {
-    for (let gy = -dotSpacing + offsetY; gy < h + dotSpacing; gy += dotSpacing) {
-      ctx.beginPath();
-      ctx.arc(gx, gy, 1.8, 0, Math.PI * 2);
-      ctx.fill();
+    const zoom = bgImage ? 1.0 + (t / Math.max(1, totalDuration)) * 0.14 : 1.02;
+    if (bgVideo && bgVideo.readyState >= 2) {
+      drawCoverMedia(ctx, bgVideo, bgVideo.videoWidth, bgVideo.videoHeight, w, h, zoom);
+    } else if (bgImage) {
+      drawCoverMedia(ctx, bgImage, bgImage.naturalWidth, bgImage.naturalHeight, w, h, zoom);
     }
-  }
+    ctx.restore();
 
-  // Soft glowing orb using the exact live website accent color
-  const orbX = w * (0.5 + 0.18 * Math.sin(t * 0.7));
-  const orbY = h * (0.38 + 0.08 * Math.cos(t * 0.55));
-  const rad = Math.max(w, h) * 0.55;
-  const orb = ctx.createRadialGradient(orbX, orbY, 10, orbX, orbY, rad);
-  orb.addColorStop(0, `${accentDark}55`);
-  orb.addColorStop(0.45, `${accent}24`);
-  orb.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = orb;
-  ctx.fillRect(0, 0, w, h);
+    // Soft readability gradient scrim over real media so text stays crisp
+    const scrim = ctx.createLinearGradient(0, 0, 0, h);
+    scrim.addColorStop(0, 'rgba(6, 12, 18, 0.42)');
+    scrim.addColorStop(0.45, 'rgba(6, 12, 18, 0.18)');
+    scrim.addColorStop(1, 'rgba(6, 12, 18, 0.78)');
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    // Dynamic website-matched backdrop gradient
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, '#071015');
+    grad.addColorStop(0.5, '#0D1E26');
+    grad.addColorStop(1, '#071317');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle moving dot grid matching the real website dot background
+    const dotSpacing = isVertical ? 36 : 40;
+    const offsetX = (t * 14) % dotSpacing;
+    const offsetY = (t * 10) % dotSpacing;
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    for (let gx = -dotSpacing + offsetX; gx < w + dotSpacing; gx += dotSpacing) {
+      for (let gy = -dotSpacing + offsetY; gy < h + dotSpacing; gy += dotSpacing) {
+        ctx.beginPath();
+        ctx.arc(gx, gy, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Soft glowing orb using the exact live website accent color
+    const orbX = w * (0.5 + 0.18 * Math.sin(t * 0.7));
+    const orbY = h * (0.38 + 0.08 * Math.cos(t * 0.55));
+    const rad = Math.max(w, h) * 0.55;
+    const orb = ctx.createRadialGradient(orbX, orbY, 10, orbX, orbY, rad);
+    orb.addColorStop(0, `${accentDark}55`);
+    orb.addColorStop(0.45, `${accent}24`);
+    orb.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = orb;
+    ctx.fillRect(0, 0, w, h);
+  }
 
   // Smooth fade/scale entrance per scene
   const ease = Math.min(1, sceneProgress * 4.2);
@@ -181,90 +249,90 @@ function drawSceneFrame(params: {
   ctx.textBaseline = 'middle';
   ctx.fillText(siteName, chipX + chipW / 2 + 8, chipY + chipH / 2);
 
-  // Visual mockup card mirroring the real website UI
-  const cardW = isVertical ? w * 0.78 : w * 0.56;
-  const cardH = isVertical ? h * 0.28 : h * 0.34;
-  const cardX = (w - cardW) / 2;
-  const cardY = isVertical ? h * 0.22 : h * 0.23;
+  // Visual mockup card mirroring the real website UI (optional when real uploaded media is used)
+  if (showCardOverlay && !hasRealMedia) {
+    const cardW = isVertical ? w * 0.78 : w * 0.56;
+    const cardH = isVertical ? h * 0.28 : h * 0.34;
+    const cardX = (w - cardW) / 2;
+    const cardY = isVertical ? h * 0.22 : h * 0.23;
 
-  roundRect(ctx, cardX, cardY, cardW, cardH, 32);
-  ctx.fillStyle = 'rgba(18, 26, 33, 0.88)';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  if (scene.visualType === 'chat') {
-    const bubbles = [
-      { left: true, w: cardW * 0.52, text: 'Hello stranger! 👋', yOff: 0.28 },
-      { left: false, w: cardW * 0.56, text: 'Hey! Let’s play a game? 😊', yOff: 0.54 },
-      { left: true, w: cardW * 0.44, text: 'Tic-Tac-Toe ready! 🎮', yOff: 0.79 },
-    ];
-    bubbles.forEach((b, idx) => {
-      const appear = Math.max(0, Math.min(1, sceneProgress * 3.5 - idx * 0.45));
-      if (appear <= 0) return;
-      ctx.save();
-      ctx.globalAlpha = appear * alpha;
-      const bx = b.left ? cardX + 28 : cardX + cardW - b.w - 28;
-      const by = cardY + cardH * b.yOff - 22;
-      roundRect(ctx, bx, by, b.w, 48, 20);
-      ctx.fillStyle = b.left ? 'rgba(255,255,255,0.12)' : accent;
-      ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = `500 ${isVertical ? 20 : 18}px DM Sans, system-ui, sans-serif`;
-      ctx.textAlign = 'left';
-      ctx.fillText(b.text, bx + 18, by + 25);
-      ctx.restore();
-    });
-  } else if (scene.visualType === 'games') {
-    // 3x3 animated Tic-Tac-Toe preview
-    const gridSize = Math.min(cardW, cardH) * 0.68;
-    const gx = (w - gridSize) / 2;
-    const gy = cardY + (cardH - gridSize) / 2;
-    const cell = gridSize / 3;
-    const marks = ['X', 'O', 'X', '', 'X', 'O', 'O', '', 'X'];
-    for (let i = 0; i < 9; i++) {
-      const cx = gx + (i % 3) * cell + 5;
-      const cy = gy + Math.floor(i / 3) * cell + 5;
-      roundRect(ctx, cx, cy, cell - 10, cell - 10, 12);
-      const isWin = i === 0 || i === 4 || i === 8;
-      ctx.fillStyle = isWin ? `${accent}AA` : 'rgba(255,255,255,0.08)';
-      ctx.fill();
-      if (marks[i] && sceneProgress * 9 > i * 0.65) {
-        ctx.fillStyle = marks[i] === 'X' ? '#FFFFFF' : accentDark;
-        ctx.font = `800 ${Math.round(cell * 0.52)}px Outfit, sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.fillText(marks[i], cx + (cell - 10) / 2, cy + (cell - 10) / 2 + 2);
-      }
-    }
-  } else if (scene.visualType === 'privacy') {
-    const cx = w / 2;
-    const cy = cardY + cardH / 2;
-    const pulse = 1 + 0.08 * Math.sin(t * 5);
-    ctx.beginPath();
-    ctx.arc(cx, cy, Math.min(cardW, cardH) * 0.25 * pulse, 0, Math.PI * 2);
-    ctx.fillStyle = `${accentDark}33`;
+    roundRect(ctx, cardX, cardY, cardW, cardH, 32);
+    ctx.fillStyle = 'rgba(18, 26, 33, 0.88)';
     ctx.fill();
-    ctx.strokeStyle = accentDark;
-    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+    ctx.lineWidth = 2;
     ctx.stroke();
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = `700 ${isVertical ? 54 : 44}px system-ui, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.fillText('🛡️', cx, cy + 4);
-  } else {
-    // Hero or CTA card with animated wave bars
-    const bars = 9;
-    const bw = 12;
-    const gap = 14;
-    const totalW = bars * bw + (bars - 1) * gap;
-    const bx0 = (w - totalW) / 2;
-    const cy = cardY + cardH / 2;
-    for (let i = 0; i < bars; i++) {
-      const bh = 28 + Math.abs(Math.sin(t * 4.5 + i * 0.7)) * (cardH * 0.48);
-      roundRect(ctx, bx0 + i * (bw + gap), cy - bh / 2, bw, bh, 6);
-      ctx.fillStyle = i % 2 === 0 ? accentDark : accent;
+
+    if (scene.visualType === 'chat') {
+      const bubbles = [
+        { left: true, w: cardW * 0.52, text: 'Hello stranger! 👋', yOff: 0.28 },
+        { left: false, w: cardW * 0.56, text: 'Hey! Let’s play a game? 😊', yOff: 0.54 },
+        { left: true, w: cardW * 0.44, text: 'Tic-Tac-Toe ready! 🎮', yOff: 0.79 },
+      ];
+      bubbles.forEach((b, idx) => {
+        const appear = Math.max(0, Math.min(1, sceneProgress * 3.5 - idx * 0.45));
+        if (appear <= 0) return;
+        ctx.save();
+        ctx.globalAlpha = appear * alpha;
+        const bx = b.left ? cardX + 28 : cardX + cardW - b.w - 28;
+        const by = cardY + cardH * b.yOff - 22;
+        roundRect(ctx, bx, by, b.w, 48, 20);
+        ctx.fillStyle = b.left ? 'rgba(255,255,255,0.12)' : accent;
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = `500 ${isVertical ? 20 : 18}px DM Sans, system-ui, sans-serif`;
+        ctx.textAlign = 'left';
+        ctx.fillText(b.text, bx + 18, by + 25);
+        ctx.restore();
+      });
+    } else if (scene.visualType === 'games') {
+      const gridSize = Math.min(cardW, cardH) * 0.68;
+      const gx = (w - gridSize) / 2;
+      const gy = cardY + (cardH - gridSize) / 2;
+      const cell = gridSize / 3;
+      const marks = ['X', 'O', 'X', '', 'X', 'O', 'O', '', 'X'];
+      for (let i = 0; i < 9; i++) {
+        const cx = gx + (i % 3) * cell + 5;
+        const cy = gy + Math.floor(i / 3) * cell + 5;
+        roundRect(ctx, cx, cy, cell - 10, cell - 10, 12);
+        const isWin = i === 0 || i === 4 || i === 8;
+        ctx.fillStyle = isWin ? `${accent}AA` : 'rgba(255,255,255,0.08)';
+        ctx.fill();
+        if (marks[i] && sceneProgress * 9 > i * 0.65) {
+          ctx.fillStyle = marks[i] === 'X' ? '#FFFFFF' : accentDark;
+          ctx.font = `800 ${Math.round(cell * 0.52)}px Outfit, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.fillText(marks[i], cx + (cell - 10) / 2, cy + (cell - 10) / 2 + 2);
+        }
+      }
+    } else if (scene.visualType === 'privacy') {
+      const cx = w / 2;
+      const cy = cardY + cardH / 2;
+      const pulse = 1 + 0.08 * Math.sin(t * 5);
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.min(cardW, cardH) * 0.25 * pulse, 0, Math.PI * 2);
+      ctx.fillStyle = `${accentDark}33`;
       ctx.fill();
+      ctx.strokeStyle = accentDark;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `700 ${isVertical ? 54 : 44}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText('🛡️', cx, cy + 4);
+    } else {
+      const bars = 9;
+      const bw = 12;
+      const gap = 14;
+      const totalW = bars * bw + (bars - 1) * gap;
+      const bx0 = (w - totalW) / 2;
+      const cy = cardY + cardH / 2;
+      for (let i = 0; i < bars; i++) {
+        const bh = 28 + Math.abs(Math.sin(t * 4.5 + i * 0.7)) * (cardH * 0.48);
+        roundRect(ctx, bx0 + i * (bw + gap), cy - bh / 2, bw, bh, 6);
+        ctx.fillStyle = i % 2 === 0 ? accentDark : accent;
+        ctx.fill();
+      }
     }
   }
 
@@ -352,7 +420,13 @@ export function AdminAiStudioTab({
   const [videoUrl, setVideoUrl] = useState('');
   const [videoExt, setVideoExt] = useState<'webm' | 'mp4'>('webm');
   const [posterUrl, setPosterUrl] = useState('');
+  const [mediaFileUrl, setMediaFileUrl] = useState('');
+  const [mediaType, setMediaType] = useState<'none' | 'image' | 'video'>('none');
+  const [mediaName, setMediaName] = useState('');
+  const [mediaFilter, setMediaFilter] = useState<MediaFilterMode>('natural');
+  const [showCaptions, setShowCaptions] = useState(true);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const mediaInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!config) return;
@@ -370,9 +444,10 @@ export function AdminAiStudioTab({
     return () => {
       if (videoUrl) URL.revokeObjectURL(videoUrl);
       if (posterUrl) URL.revokeObjectURL(posterUrl);
+      if (mediaFileUrl) URL.revokeObjectURL(mediaFileUrl);
       stopActiveVoice();
     };
-  }, [videoUrl, posterUrl]);
+  }, [videoUrl, posterUrl, mediaFileUrl]);
 
   if (!config) return null;
 
@@ -526,7 +601,44 @@ export function AdminAiStudioTab({
     }
   };
 
-  const handleSavePoster = () => {
+  const handlePickMedia = (file: File | null) => {
+    if (!file) return;
+    if (mediaFileUrl) URL.revokeObjectURL(mediaFileUrl);
+    const nextUrl = URL.createObjectURL(file);
+    if (file.type.startsWith('image/')) {
+      setMediaType('image');
+      setMediaFileUrl(nextUrl);
+      setMediaName(file.name);
+      showToast('ok', 'Real photo loaded! It will animate smoothly behind your Bengali voiceover.');
+    } else if (file.type.startsWith('video/')) {
+      setMediaType('video');
+      setMediaFileUrl(nextUrl);
+      setMediaName(file.name);
+      showToast('ok', 'Real video clip loaded! It will be edited with captions & voiceover.');
+    } else {
+      URL.revokeObjectURL(nextUrl);
+      showToast('err', 'Please choose a photo (JPG/PNG) or video (MP4/MOV/WebM) file.');
+    }
+  };
+
+  const clearMedia = () => {
+    if (mediaFileUrl) URL.revokeObjectURL(mediaFileUrl);
+    setMediaFileUrl('');
+    setMediaType('none');
+    setMediaName('');
+    if (mediaInputRef.current) mediaInputRef.current.value = '';
+  };
+
+  const loadBgImage = (): Promise<HTMLImageElement | null> =>
+    new Promise((resolve) => {
+      if (mediaType !== 'image' || !mediaFileUrl) return resolve(null);
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = mediaFileUrl;
+    });
+
+  const handleSavePoster = async () => {
     const canvas = canvasRef.current;
     if (!canvas || !script) return;
     const isVert = videoAspect === '9:16';
@@ -534,6 +646,7 @@ export function AdminAiStudioTab({
     canvas.height = isVert ? 1920 : 720;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    const bgImage = await loadBgImage();
     drawSceneFrame({
       ctx,
       w: canvas.width,
@@ -544,6 +657,9 @@ export function AdminAiStudioTab({
       sceneProgress: 0.65,
       config,
       ctaLabel: script.ctaLabel,
+      bgImage,
+      mediaFilter,
+      showCardOverlay: showCaptions,
     });
     canvas.toBlob((blob) => {
       if (!blob) return;
@@ -586,6 +702,28 @@ export function AdminAiStudioTab({
     }
 
     const totalSec = Math.min(20, Math.max(15, script.totalDurationSec || videoDuration));
+    const bgImage = await loadBgImage();
+    let bgVideo: HTMLVideoElement | null = null;
+    if (mediaType === 'video' && mediaFileUrl) {
+      bgVideo = document.createElement('video');
+      bgVideo.src = mediaFileUrl;
+      bgVideo.muted = true;
+      bgVideo.loop = true;
+      bgVideo.playsInline = true;
+      bgVideo.crossOrigin = 'anonymous';
+      await new Promise<void>((resolve) => {
+        if (!bgVideo) return resolve();
+        bgVideo.onloadeddata = () => resolve();
+        bgVideo.onerror = () => resolve();
+        bgVideo.load();
+      });
+      try {
+        await bgVideo.play();
+      } catch {
+        // continue gracefully even if autoplay blocked
+      }
+    }
+
     const canvasStream = canvas.captureStream(30);
 
     // Mix pleasant ambient synth music + Gemini Bengali female voiceover directly into the video file!
@@ -693,6 +831,10 @@ export function AdminAiStudioTab({
         sceneProgress: sp,
         config,
         ctaLabel: script.ctaLabel,
+        bgImage,
+        bgVideo,
+        mediaFilter,
+        showCardOverlay: showCaptions,
       });
 
       setRenderProgress(Math.round((clampedT / totalSec) * 100));
@@ -708,6 +850,7 @@ export function AdminAiStudioTab({
     await donePromise;
 
     try {
+      bgVideo?.pause();
       voiceSource?.stop();
       await audioCtx?.close();
     } catch {
@@ -722,7 +865,7 @@ export function AdminAiStudioTab({
     setVideoExt(ext);
     setRenderProgress(100);
     setRendering(false);
-    showToast('ok', `Promo video (${totalSec}s) ready! Tap Save to Gallery.`);
+    showToast('ok', `Video (${totalSec}s) ready! Tap Save to Gallery.`);
   };
 
   return (
@@ -730,9 +873,17 @@ export function AdminAiStudioTab({
       <div>
         <h1 className="font-display text-xl font-semibold">AI Voice &amp; Video Studio</h1>
         <p className="text-xs text-[#556070] dark:text-[#8FA0B2] mt-0.5">
-          Control Server Shutdown, Top TV-Style Ticker Notice, talk to your personal female-voice AI assistant, and create 15–20s Bengali promo videos.
+          Control Server Shutdown, Top TV-Style Ticker Notice, talk to your personal AI friend, and edit promo videos with your own real photos/clips &amp; Bengali voiceover.
         </p>
       </div>
+
+      {/* Private Admin Profile & Friend Memory */}
+      <AdminProfileCard
+        config={config}
+        authFetch={authFetch}
+        onConfigUpdated={onConfigUpdated}
+        showToast={showToast}
+      />
 
       {/* 1. SERVER SHUTDOWN + TOP TICKER CONTROLS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1020,16 +1171,80 @@ export function AdminAiStudioTab({
         </div>
       </div>
 
-      {/* 4. 15–20s ANIMATED PROMO VIDEO & POSTER STUDIO */}
+      {/* 4. 15–20s PROMO VIDEO EDITOR & CINEMATIC PROMPT STUDIO */}
       <div className="rounded-2xl border border-[#E2E6EC] dark:border-[#232E3B] bg-white dark:bg-[#131A22] p-5 space-y-4">
         <div>
           <h2 className="font-display text-base font-semibold flex items-center gap-2">
             <Film className="w-4 h-4 text-[var(--zavora-accent)]" />
-            15–20s Promo Video &amp; Poster Studio (Bengali Voice)
+            Promo Video Editor &amp; Cinematic Prompt Studio (Bengali Voice)
           </h2>
           <p className="text-[11px] text-[#556070] dark:text-[#8FA0B2] mt-0.5">
-            Creates an animated ad using your exact live website colors, name, games &amp; features with Bengali female voiceover — save straight to your phone gallery!
+            Upload your own real photo or video clip to edit with animated captions, mood filters &amp; Bengali female voiceover — or copy the generated cinematic prompt for AI video tools.
           </p>
+        </div>
+
+        {/* Honest capability note */}
+        <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-500/30 text-[11px] text-amber-900 dark:text-amber-200">
+          <Info className="w-4 h-4 shrink-0 mt-0.5" />
+          <p>
+            <strong>Note:</strong> Generating brand-new photorealistic videos of real people directly requires a paid video API key (not currently enabled). You can <strong>upload any real photo or video clip below</strong> to edit &amp; mix with AI Bengali voiceover right here, or copy the <strong>Cinematic Video Prompt</strong> Gemini builds for you!
+          </p>
+        </div>
+
+        {/* Real Photo / Video Clip Uploader */}
+        <div className="rounded-xl border border-dashed border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFB] dark:bg-[#0D131A] p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold flex items-center gap-1.5">
+              <Upload className="w-3.5 h-3.5 text-[var(--zavora-accent)]" />
+              {mediaType === 'none'
+                ? 'Optional: Upload Real Photo or Video Clip'
+                : `Loaded (${mediaType}): ${mediaName}`}
+            </p>
+            <p className="text-[11px] text-[#556070] dark:text-[#8FA0B2] mt-0.5">
+              {mediaType === 'none'
+                ? 'Add a photo (with smooth zoom motion) or short video clip as your background.'
+                : 'Your real media will play behind the brand chip, captions & Bengali AI voiceover.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={mediaInputRef}
+              type="file"
+              accept="image/*,video/*"
+              className="hidden"
+              onChange={(e) => handlePickMedia(e.target.files?.[0] || null)}
+            />
+            <button
+              type="button"
+              onClick={() => mediaInputRef.current?.click()}
+              className="h-8 px-3.5 rounded-full bg-[#0D1B21] dark:bg-[#EDF3F5] text-white dark:text-[#0D1B21] text-xs font-semibold inline-flex items-center gap-1.5"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {mediaType === 'none' ? 'Choose Photo/Video' : 'Change'}
+            </button>
+            {mediaType !== 'none' && (
+              <>
+                <select
+                  value={mediaFilter}
+                  onChange={(e) => setMediaFilter(e.target.value as MediaFilterMode)}
+                  className="h-8 px-2.5 rounded-full border border-[#E2E6EC] dark:border-[#232E3B] bg-white dark:bg-[#131A22] text-[11px]"
+                >
+                  <option value="natural">Natural Look</option>
+                  <option value="warm">Warm Cinematic</option>
+                  <option value="cool">Cool Teal</option>
+                  <option value="contrast">Dark Contrast</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={clearMedia}
+                  className="h-8 w-8 rounded-full border border-[#E2E6EC] dark:border-[#232E3B] inline-flex items-center justify-center text-[#DC2626]"
+                  aria-label="Remove uploaded media"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -1037,7 +1252,7 @@ export function AdminAiStudioTab({
             rows={3}
             value={videoPrompt}
             onChange={(e) => setVideoPrompt(e.target.value)}
-            placeholder="বিজ্ঞাপনে কী কী বলতে চান লিখুন (যেমন: একদম পরিচয় গোপন চ্যাট, ২ জনের গেম, ফ্রি ও নিরাপদ)..."
+            placeholder="কী ভিডিও চান লিখুন (যেমন: একটি মেয়ে হাতে iPhone নিয়ে সুন্দর জায়গায় দাঁড়িয়ে বাংলায় আমাদের ওয়েবসাইট সম্পর্কে বলছে)..."
             className="md:col-span-2 p-3 rounded-xl border border-[#E2E6EC] dark:border-[#232E3B] bg-[#F8FAFB] dark:bg-[#0D131A] text-sm resize-none"
           />
           <div className="space-y-2.5">
@@ -1058,6 +1273,15 @@ export function AdminAiStudioTab({
               <option value="9:16">9:16 Vertical (Reels / TikTok / Shorts)</option>
               <option value="16:9">16:9 Landscape (YouTube / Facebook)</option>
             </select>
+            <label className="flex items-center gap-2 text-[11px] text-[#556070] dark:text-[#8FA0B2] cursor-pointer px-1">
+              <input
+                type="checkbox"
+                checked={showCaptions}
+                onChange={(e) => setShowCaptions(e.target.checked)}
+                className="w-3.5 h-3.5 accent-[var(--zavora-accent)]"
+              />
+              Show animated UI card (when no photo/video)
+            </label>
           </div>
         </div>
 
@@ -1128,6 +1352,28 @@ export function AdminAiStudioTab({
                 </div>
               ))}
             </div>
+            {script.cinematicPrompt && (
+              <div className="mt-2 pt-2 border-t border-[#E2E6EC] dark:border-[#232E3B] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[11px]">
+                    Copy-Ready Photorealistic AI Video Prompt
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(script.cinematicPrompt || '');
+                      showToast('ok', 'Cinematic prompt copied! Paste into any AI video tool.');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--zavora-accent-soft)] text-[var(--zavora-accent)] text-[10px] font-semibold hover:opacity-85"
+                  >
+                    <Copy className="w-3 h-3" /> Copy Prompt
+                  </button>
+                </div>
+                <p className="p-2.5 rounded-lg bg-white dark:bg-[#131A22] border border-[#E2E6EC] dark:border-[#232E3B] text-[11px] leading-relaxed text-[#374151] dark:text-[#CBD5E1]">
+                  {script.cinematicPrompt}
+                </p>
+              </div>
+            )}
           </div>
         )}
 

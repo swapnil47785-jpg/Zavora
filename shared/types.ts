@@ -63,6 +63,11 @@ export interface SiteConfig {
   tickerSpeed: 'slow' | 'normal' | 'fast';
   voiceWarningEnabled: boolean;
   adminAutoRecognize: boolean;
+  adminProfileName: string;
+  adminProfileNickname: string;
+  adminAiTone: 'best_friend' | 'loyal_partner' | 'respectful_assistant';
+  adminAiLanguage: 'auto' | 'bn' | 'banglish' | 'en';
+  adminProfileNotes: string;
 }
 
 export type ChatGameType =
@@ -415,6 +420,7 @@ export interface PromoVideoScript {
   totalDurationSec: number;
   voiceoverBn: string;
   ctaLabel: string;
+  cinematicPrompt?: string;
   scenes: PromoVideoScene[];
 }
 
